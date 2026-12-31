@@ -164,6 +164,8 @@ export async function searchAudiusTracks(
   const cleanTag =
     tag && tag !== 'All' && tag !== 'Archive' && tag !== '320k' ? tag.trim() : '';
 
+  // When user types a specific song title, search strictly for that title instead
+  // of locking it to the previously selected genre chip.
   const effectiveFilter = normalizedQ || cleanTag;
   const lowerEffective = effectiveFilter.toLowerCase();
 
@@ -174,13 +176,13 @@ export async function searchAudiusTracks(
     queryBatch = ['mehdi hassan', 'ghulam ali', 'farida khanum', 'urdu ghazal'];
   } else if (lowerEffective === 'ghazal') {
     queryBatch = ['urdu ghazal', 'jagjit singh', 'mehdi hassan', 'ghulam ali'];
-  } else if (normalizedQ && cleanTag && !normalizedQ.includes(cleanTag.toLowerCase())) {
-    queryBatch = [normalizedQ, `${normalizedQ} ${cleanTag}`];
+  } else if (normalizedQ) {
+    queryBatch = [normalizedQ];
   } else {
-    queryBatch = [normalizedQ || cleanTag];
+    queryBatch = [cleanTag];
   }
 
-  const perQuery = queryBatch.length > 1 ? Math.max(8, Math.ceil(limit / 2)) : Math.max(limit, 25);
+  const perQuery = queryBatch.length > 1 ? Math.max(10, Math.ceil(limit / 2)) : Math.max(limit, 30);
   const settled = await Promise.allSettled(
     queryBatch.map((q) => fetchAudiusQuery(base, q, perQuery, signal))
   );
@@ -199,6 +201,27 @@ export async function searchAudiusTracks(
       }
     } else if (!firstError) {
       firstError = r.reason;
+    }
+  }
+
+  // Fallback for multi-word Roman-Hindi song titles (e.g. "aaj jaane ki zid" -> "aaj jaane" or "lag ja gale" -> "lagjagale").
+  const words = normalizedQ.split(/\s+/).filter((w) => w.length >= 2);
+  if (combined.length < 3 && words.length >= 2 && !signal?.aborted) {
+    const fallbackQueries = [words.slice(0, 2).join(' '), words.join('')].filter(
+      (fq, idx, arr) => fq !== normalizedQ && arr.indexOf(fq) === idx
+    );
+    const fbSettled = await Promise.allSettled(
+      fallbackQueries.map((fq) => fetchAudiusQuery(base, fq, 20, signal))
+    );
+    for (const r of fbSettled) {
+      if (r.status === 'fulfilled') {
+        for (const track of r.value) {
+          if (seen.has(track.id)) continue;
+          if (!isRelevantMusicTrack(track, effectiveFilter)) continue;
+          seen.add(track.id);
+          combined.push(track);
+        }
+      }
     }
   }
 

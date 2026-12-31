@@ -166,6 +166,147 @@ export function expandSearchTerms(raw: string): string[] {
   return normalized.split(/\s+/).filter((t) => t.length >= 2);
 }
 
+export function compactAlphaNum(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9\u0600-\u06FF\u0900-\u097F]+/g, '');
+}
+
+/**
+ * Light Roman-Hindi/Urdu phonetic folding so common spelling variants match:
+ * e.g. jaane/jane, pyaar/pyar, naa/na, mein/main, dil/dila, tumhein/tumhe.
+ */
+export function foldRomanHindi(word: string): string {
+  return word
+    .toLowerCase()
+    .replace(/aa+/g, 'a')
+    .replace(/ee+/g, 'i')
+    .replace(/oo+/g, 'u')
+    .replace(/ei/g, 'i')
+    .replace(/ai/g, 'e')
+    .replace(/au/g, 'o')
+    .replace(/ph/g, 'f')
+    .replace(/kh/g, 'k')
+    .replace(/gh/g, 'g')
+    .replace(/bh/g, 'b')
+    .replace(/dh/g, 'd')
+    .replace(/th/g, 't')
+    .replace(/sh/g, 's')
+    .replace(/chh/g, 'c')
+    .replace(/ch/g, 'c')
+    .replace(/([a-z])\1+/g, '$1')
+    .replace(/e$/g, '')
+    .replace(/n$/g, '');
+}
+
+/**
+ * Builds a safe, non-nested fuzzy regex for Roman-Hindi / Urdu spelling variants:
+ * handles v/w, z/j, q/k, f/ph, s/sh, double letters, and vowel stretches (a/aa, e/ee/i, o/oo/u).
+ */
+export function buildFuzzyWordRegex(rawWord: string): RegExp | null {
+  const w = rawWord.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 20);
+  if (w.length < 3) return null;
+
+  let pattern = '';
+  let i = 0;
+  while (i < w.length) {
+    const ch = w[i];
+    const two = w.slice(i, i + 2);
+    if (two === 'ph') {
+      pattern += '(?:ph|f)';
+      i += 2;
+    } else if (two === 'ch') {
+      pattern += 'ch+';
+      i += 2;
+    } else if (two === 'sh') {
+      pattern += 'sh?';
+      i += 2;
+    } else if (two === 'kh' || two === 'gh' || two === 'bh' || two === 'dh' || two === 'th') {
+      pattern += `${ch}h?`;
+      i += 2;
+    } else if (ch === 'a' || ch === 'e' || ch === 'i' || ch === 'o' || ch === 'u' || ch === 'y') {
+      // Collapse consecutive vowels into a single bounded vowel group (no nested quantifiers).
+      while (i < w.length && 'aeiouy'.includes(w[i])) i += 1;
+      pattern += ch === 'a' ? '[ae]{1,2}' : ch === 'o' || ch === 'u' ? '[ou]{1,2}' : '[eiy]{1,2}';
+    } else if (ch === 'v' || ch === 'w') {
+      pattern += '[vw]';
+      i += 1;
+    } else if (ch === 'z' || ch === 'j') {
+      pattern += '[zj]';
+      i += 1;
+    } else if (ch === 'q' || ch === 'k') {
+      pattern += '[qk]';
+      i += 1;
+    } else if (ch === 'f') {
+      pattern += '(?:f|ph)';
+      i += 1;
+    } else if (ch === 's') {
+      pattern += 'sh?';
+      i += 1;
+    } else {
+      // Allow optional h after aspirated stops (b,d,g,k,t,c) or single repeated consonant.
+      const prev = w[i - 1];
+      if (ch !== prev) pattern += 'bdgkpt'.includes(ch) ? `${ch}h?` : `${ch}+`;
+      i += 1;
+    }
+  }
+
+  // Strictly anchored to word boundaries so "ghazal" never matches "gaza" and "hindi" never matches "hindia".
+  return new RegExp(`(^|[^a-z0-9])${pattern}($|[^a-z0-9])`, 'i');
+}
+
+function boundedEditDistance(a: string, b: string, maxDist: number): number {
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const dp = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j += 1) dp[j] = j;
+  for (let i = 1; i <= a.length; i += 1) {
+    let prev = dp[0];
+    dp[0] = i;
+    let rowMin = dp[0];
+    for (let j = 1; j <= b.length; j += 1) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+      if (dp[j] < rowMin) rowMin = dp[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+  }
+  return dp[b.length];
+}
+
+const STRICT_WORD_ONLY = new Set(['hindi', 'urdu', 'ghazal', 'sufi', 'gaza', 'punjab', 'punjabi']);
+
+export function matchesFuzzyTerm(haystack: string, word: string): boolean {
+  if (containsWholeWord(haystack, word)) return true;
+  if (word.length < 3 || /[^\x00-\x7F]/.test(word)) return false;
+
+  // 1. Safe Roman-Hindi / Urdu regex check (handles v/w, z/j, q/k, f/ph, vowel stretches)
+  const fuzzyRe = buildFuzzyWordRegex(word);
+  if (fuzzyRe && fuzzyRe.test(haystack)) return true;
+
+  // 2. Phonetic folding check
+  const targetFold = foldRomanHindi(word);
+  const hayWords = haystack
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3);
+  if (targetFold.length >= 3 && hayWords.some((hw) => foldRomanHindi(hw) === targetFold)) {
+    return true;
+  }
+
+  // 3. Guarded typo distance for longer words (same starting letter, never on strict genre tags like "hindi").
+  if (!STRICT_WORD_ONLY.has(word.toLowerCase()) && word.length >= 5) {
+    const maxDist = word.length >= 8 ? 2 : 1;
+    const firstChar = word[0].toLowerCase();
+    return hayWords.some(
+      (hw) =>
+        hw[0] === firstChar &&
+        hw.length >= 4 &&
+        boundedEditDistance(word.toLowerCase(), hw, maxDist) <= maxDist
+    );
+  }
+  return false;
+}
+
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -179,8 +320,12 @@ function containsWholeWord(haystack: string, word: string): boolean {
   return re.test(haystack);
 }
 
+function matchesTermSmart(haystack: string, word: string): boolean {
+  return matchesFuzzyTerm(haystack, word);
+}
+
 const NOISE_PATTERN =
-  /\b(quran|surah|reciter|hadith|tafseer|bayans?|sermon|interview|podcast|uscourts|peace plan|flotzilla|trump|bensound)\b/i;
+  /\b(quran|surah|reciter|hadith|tafseer|bayans?|sermon|interview|podcast|uscourts|peace plan|flotzilla|trump|bensound|sholawat)\b/i;
 
 export function isRelevantMusicTrack(track: Track, rawQuery: string): boolean {
   const cleanQ = normalizeSearchQuery(rawQuery);
@@ -201,35 +346,43 @@ export function isRelevantMusicTrack(track: Track, rawQuery: string): boolean {
 
   // Special handling for Pakistani Ghazal queries so real Pakistani masters match even if "pakistani" isn't in the title.
   if (cleanQ === 'pakistani ghazal' || cleanQ === 'urdu ghazal') {
-    const hasGhazalOrMaster =
+    return (
       containsWholeWord(haystack, 'ghazal') ||
       containsWholeWord(haystack, 'ghazals') ||
       /(mehdi hassan|ghulam ali|farida khanum|iqbal bano|abida parveen|ahmed rushdi|noor jehan|ataullah|munni begum|habib wali|pakistan)/i.test(
         haystack
-      );
-    return hasGhazalOrMaster;
+      )
+    );
+  }
+
+  // Exact or spaceless full phrase match catches titles like "TumHiHo" / "LagJaGale" / "ChupkeChupke".
+  const compactQ = compactAlphaNum(cleanQ);
+  const compactHay = compactAlphaNum(`${title} ${artist}`);
+  if (compactQ.length >= 5 && compactHay.includes(compactQ)) {
+    return true;
   }
 
   const terms = expandSearchTerms(cleanQ);
   if (terms.length === 0) return true;
 
-  // Single-word query MUST match whole word (prevents "ghazal" -> "gaza" and "hindi" -> "hindia").
+  // Single-word query: allow safe fuzzy regex for artist/song typos (e.g. "arjit" -> "arijit", "ghajal" -> "ghazal")
+  // while keeping strict word boundaries so "ghazal" never matches "gaza", "hindi" never matches "hindia", and "kabira" never matches "karina".
   if (terms.length === 1) {
     const term = terms[0];
     return (
-      containsWholeWord(title, term) ||
-      containsWholeWord(artist, term) ||
-      containsWholeWord(tags, term)
+      matchesFuzzyTerm(title, term) ||
+      matchesFuzzyTerm(artist, term) ||
+      matchesFuzzyTerm(tags, term)
     );
   }
 
-  // Multi-word query: require exact phrase OR at least half (min 2) of the meaningful words to match as whole words.
+  // Multi-word song title: exact phrase OR enough smart/regex/phonetic word matches.
   if (haystack.includes(cleanQ)) return true;
   let hits = 0;
   for (const term of terms) {
-    if (containsWholeWord(haystack, term)) hits += 1;
+    if (matchesTermSmart(haystack, term)) hits += 1;
   }
-  const required = Math.min(terms.length, Math.max(2, Math.ceil(terms.length * 0.6)));
+  const required = Math.min(terms.length, Math.max(2, Math.ceil(terms.length * 0.55)));
   return hits >= required;
 }
 
@@ -257,15 +410,15 @@ function trackRelevanceScore(track: Track, query: string): number {
   let score = 0;
 
   // MP3 smoothness & bitrate bonus (prefer smooth MP3 up to 320kbps)
-  if (track.isMp3 !== false && track.quality !== 'flac') score += 35;
-  if (track.bitrateKbps >= 300) score += 22;
-  else if (track.bitrateKbps >= 256) score += 18;
-  else if (track.bitrateKbps >= 192) score += 14;
-  else if (track.bitrateKbps >= 128) score += 9;
+  if (track.isMp3 !== false && track.quality !== 'flac') score += 32;
+  if (track.bitrateKbps >= 300) score += 20;
+  else if (track.bitrateKbps >= 256) score += 16;
+  else if (track.bitrateKbps >= 192) score += 12;
+  else if (track.bitrateKbps >= 128) score += 8;
 
   // Popularity signal (log-scaled)
   const pop = (track.playCount || 0) + (track.downloads || 0) + (track.favoriteCount || 0) * 6;
-  if (pop > 0) score += Math.min(28, Math.log10(pop + 1) * 6.5);
+  if (pop > 0) score += Math.min(24, Math.log10(pop + 1) * 5.8);
 
   if (track.durationSeconds >= 90 && track.durationSeconds <= 1200) score += 8;
 
@@ -281,27 +434,33 @@ function trackRelevanceScore(track: Track, query: string): number {
     return score;
   }
 
+  const compactQ = compactAlphaNum(cleanQ);
+  const compactTitle = compactAlphaNum(title);
   const terms = expandSearchTerms(cleanQ);
-  if (title === cleanQ) score += 160;
-  else if (title.startsWith(cleanQ)) score += 100;
-  else if (title.includes(cleanQ)) score += 75;
+  if (title === cleanQ) score += 180;
+  else if (title.startsWith(cleanQ)) score += 120;
+  else if (title.includes(cleanQ)) score += 95;
+  else if (compactQ.length >= 5 && compactTitle.includes(compactQ)) score += 85;
   else if (artist.includes(cleanQ)) score += 65;
 
   let matchedCount = 0;
   for (const term of terms) {
     if (containsWholeWord(title, term)) {
-      score += 36;
+      score += 40;
       matchedCount += 1;
-    } else if (containsWholeWord(artist, term)) {
+    } else if (matchesTermSmart(title, term)) {
       score += 28;
       matchedCount += 1;
-    } else if (containsWholeWord(tags, term)) {
-      score += 12;
+    } else if (containsWholeWord(artist, term)) {
+      score += 26;
+      matchedCount += 1;
+    } else if (matchesTermSmart(tags, term)) {
+      score += 10;
       matchedCount += 1;
     }
   }
 
-  if (terms.length > 1 && matchedCount >= terms.length) score += 40;
+  if (terms.length > 1 && matchedCount >= terms.length) score += 45;
   return score;
 }
 
