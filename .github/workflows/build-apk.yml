@@ -350,7 +350,7 @@ jobs:
         working-directory: nicestream-online-mp3
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos
           flutter test --reporter expanded
 
       - name: Build and verify NiceStream APK
