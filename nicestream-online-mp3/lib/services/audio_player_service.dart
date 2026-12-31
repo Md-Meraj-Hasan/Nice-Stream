@@ -19,7 +19,15 @@ class NiceStreamAudioHandler extends BaseAudioHandler
     'Accept': '*/*',
   };
 
-  final AudioPlayer _player = AudioPlayer();
+  // Android-native audio effects. These improve clarity/loudness without
+  // claiming to enable proprietary Dolby Atmos processing.
+  final AndroidEqualizer _equalizer = AndroidEqualizer();
+  final AndroidLoudnessEnhancer _loudnessEnhancer = AndroidLoudnessEnhancer();
+  late final AudioPlayer _player = AudioPlayer(
+    audioPipeline: AudioPipeline(
+      androidAudioEffects: [_loudnessEnhancer, _equalizer],
+    ),
+  );
   final ConcatenatingAudioSource _playlist = ConcatenatingAudioSource(
     useLazyPreparation: true,
     children: [],
@@ -53,6 +61,16 @@ class NiceStreamAudioHandler extends BaseAudioHandler
   Future<void> _init() async {
     final session = await AudioSession.instance;
     await session.configure(const AudioSessionConfiguration.music());
+
+    // Enable supported Android processing by default; unsupported platforms
+    // safely bypass these Android-only effects.
+    try {
+      await _equalizer.setEnabled(true);
+      await _loudnessEnhancer.setTargetGain(0.8);
+      await _loudnessEnhancer.setEnabled(true);
+    } catch (_) {
+      // Audio effects are optional and must never prevent playback.
+    }
 
     _player.playbackEventStream.listen(
       _broadcastState,
@@ -136,12 +154,40 @@ class NiceStreamAudioHandler extends BaseAudioHandler
         initialIndex: safeIndex,
         initialPosition: Duration.zero,
       );
+      await _applyVoiceClarityPreset();
       final target = _queueTracks[safeIndex];
       mediaItem.add(_toMediaItem(target));
       _currentTrackController.add(target);
       await _player.play();
     } catch (error) {
       await _handleStreamFailure(error);
+    }
+  }
+
+  /// A warm, smooth listening curve: gently support low mids while softening
+  /// presence and treble to avoid sharp or piercing vocals. Band layout varies.
+  Future<void> _applyVoiceClarityPreset() async {
+    try {
+      final parameters = await _equalizer.parameters;
+      for (final band in parameters.bands) {
+        final hz = band.centerFrequency;
+        final gain = hz < 120
+            ? 0.4
+            : hz < 350
+                ? 0.3
+                : hz < 900
+                    ? 0.2
+                    : hz < 1800
+                        ? 0.4
+                        : hz < 5000
+                            ? 0.5
+                            : hz < 10000
+                                ? -0.3
+                                : -0.6;
+        await band.setGain(gain.clamp(parameters.minDecibels, parameters.maxDecibels).toDouble());
+      }
+    } catch (_) {
+      // Keep audio playback working on devices without an available EQ.
     }
   }
 

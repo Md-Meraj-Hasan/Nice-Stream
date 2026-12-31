@@ -471,12 +471,6 @@ class _TrackRow extends ConsumerWidget {
     final isCurrent = current?.id == track.id;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     const accent = Color(0xFFFF4D5A);
-    final badgeColor = track.quality == AudioQuality.flac
-        ? const Color(0xFF14B8A6)
-        : track.quality == AudioQuality.kbps320
-            ? accent
-            : const Color(0xFFF59E0B);
-
     final isRtl = containsRtlText(track.title);
 
     return InkWell(
@@ -517,57 +511,17 @@ class _TrackRow extends ConsumerWidget {
                     textDirection: isRtl ? TextDirection.rtl : TextDirection.ltr,
                     child: Text(
                       track.title,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
                             fontWeight: FontWeight.w700,
+                            height: 1.15,
                             color: isCurrent ? accent : null,
-                          ),
-                    ),
-                  ),
-                  const SizedBox(height: 3),
-                  Directionality(
-                    textDirection: containsRtlText(track.artist)
-                        ? TextDirection.rtl
-                        : TextDirection.ltr,
-                    child: Text(
-                      track.subtitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                            color: isDark
-                                ? const Color(0xFF9CA3AF)
-                                : const Color(0xFF64748B),
                           ),
                     ),
                   ),
                 ],
               ),
-            ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: badgeColor.withOpacity(0.12),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: badgeColor.withOpacity(0.75)),
-              ),
-              child: Text(
-                track.quality.badge,
-                style: TextStyle(
-                  color: badgeColor,
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Text(
-              track.formattedDuration,
-              style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                    fontFeatures: const [FontFeature.tabularFigures()],
-                    color: isDark ? const Color(0xFF9CA3AF) : const Color(0xFF64748B),
-                  ),
             ),
             const SizedBox(width: 6),
             IconButton(
