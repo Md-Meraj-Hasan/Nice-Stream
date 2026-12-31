@@ -10,7 +10,7 @@ Future<void> main() async {
 
   final audioHandler = await AudioService.init<NiceStreamAudioHandler>(
     builder: NiceStreamAudioHandler.new,
-    config: const AudioServiceConfig(
+    config: AudioServiceConfig(
       androidNotificationChannelId: 'com.nicestream.audio.playback',
       androidNotificationChannelName: 'NiceStream Playback',
       androidNotificationOngoing: true,
