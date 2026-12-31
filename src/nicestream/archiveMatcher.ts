@@ -85,10 +85,14 @@ export function cleanArchiveFileLabel(filename: string): string {
   );
 }
 
-function candidateMatchScore(cand: ArchiveCandidate, query: string): number {
+const JUNK_FILE_RE = /\b(return of hanuman|skyfall|adele|naruto|minecraft|ringtone)\b/i;
+const GENERIC_UPLOADER_RE =
+  /^(archival recording|unknown|bhojpurigeetmala|khushiji|lakshman ragde|sangeet wala|ashwani kumar|various|admin)$/i;
+
+function matchTextScore(text: string, query: string): number {
   const cleanQ = normalizeSearchQuery(query);
   if (!cleanQ) return 0;
-  const hay = `${cand.title} ${cleanArchiveFileLabel(cand.name)}`.toLowerCase();
+  const hay = text.toLowerCase();
   const compactQ = compactAlphaNum(cleanQ);
   const compactHay = compactAlphaNum(hay);
   let score = 0;
@@ -106,6 +110,11 @@ function candidateMatchScore(cand: ArchiveCandidate, query: string): number {
     }
   }
   return score;
+}
+
+function candidateMatchScore(cand: ArchiveCandidate, query: string): number {
+  // Include full path (folder/album name + filename) so "Anup Jalota/01 Janakinath.mp3" matches!
+  return matchTextScore(`${cand.title} ${cand.name.replace(/[/._-]+/g, ' ')}`, query);
 }
 
 export function matchArchiveFolderFiles(
@@ -154,6 +163,11 @@ export function matchArchiveFolderFiles(
 
   if (candidates.length === 0) return [];
 
+  const metaTitle = readArchiveString(meta.title) || doc.title || doc.identifier;
+  const rawCreator = readArchiveString(meta.creator) || doc.creator || '';
+  const folderHaystack = `${metaTitle} ${doc.title} ${rawCreator} ${doc.identifier.replace(/[_-]+/g, ' ')}`;
+  const folderMatchScore = matchTextScore(folderHaystack, effectiveQuery);
+
   const scored = candidates.map((c) => ({
     cand: c,
     match: candidateMatchScore(c, effectiveQuery),
@@ -169,20 +183,42 @@ export function matchArchiveFolderFiles(
     return a.cand.name.toLowerCase().localeCompare(b.cand.name.toLowerCase());
   });
 
-  const metaTitle = readArchiveString(meta.title) || doc.title || doc.identifier;
   const isCompilation = COMPILATION_RE.test(metaTitle) || candidates.length >= 2;
-  const maxPicksPerFolder = hasUserQuery ? 6 : candidates.length <= 3 ? candidates.length : 1;
+  const isEvergreenMode = /evergreen/i.test(effectiveQuery);
+  const maxPicksPerFolder =
+    hasUserQuery || isEvergreenMode
+      ? 6
+      : candidates.length <= 3
+        ? candidates.length
+        : 1;
 
   let picks = hasUserQuery
     ? scored.filter((s) => s.match > 0).slice(0, maxPicksPerFolder)
     : scored.slice(0, maxPicksPerFolder);
 
-  // Drop mislabelled folders when user searched a specific title and no MP3 inside matches.
+  // If the folder ITSELF matches the searched artist/album (e.g. "Au91 - Old songs of Attaullah Khan-1",
+  // "Anup Jalota Bhajans", "Chandan Dass") keep its real MP3 songs even when individual filenames don't
+  // repeat the artist's name — while filtering out obvious mislabelled junk like "Return Of Hanuman" / "Skyfall".
   if (picks.length === 0) {
-    if (hasUserQuery && candidates.length >= 1) {
+    if (hasUserQuery && folderMatchScore >= 24) {
+      picks = scored
+        .filter((s) => !JUNK_FILE_RE.test(`${s.cand.title} ${s.cand.name}`))
+        .slice(0, maxPicksPerFolder);
+    } else if (hasUserQuery) {
       return [];
+    } else {
+      picks = [scored[0]];
     }
-    picks = [scored[0]];
+  }
+  if (picks.length === 0) return [];
+
+  const cleanCreator = rawCreator && !GENERIC_UPLOADER_RE.test(rawCreator.trim())
+    ? rawCreator.trim()
+    : cleanTrackTitle(metaTitle).slice(0, 60) || 'Archival Recording';
+
+  const baseTags = [...(doc.subjects.length > 0 ? doc.subjects : ['Archive', 'MP3'])];
+  if (folderMatchScore >= 24) {
+    baseTags.push(cleanTrackTitle(metaTitle));
   }
 
   const out: Track[] = [];
@@ -201,7 +237,7 @@ export function matchArchiveFolderFiles(
     const track: Track = {
       id: `archive:${doc.identifier}:${i}:${best.name.slice(-20)}`,
       title: finalTitle || metaTitle,
-      artist: readArchiveString(meta.creator) || doc.creator || 'Archival Recording',
+      artist: cleanCreator,
       source: 'archive',
       streamUrl: best.url,
       fallbackStreamUrl: !isCompilation ? fallback?.url : undefined,
@@ -210,7 +246,7 @@ export function matchArchiveFolderFiles(
       quality: best.quality,
       bitrateKbps: best.bitrateKbps,
       formatLabel: best.formatLabel,
-      tags: doc.subjects.length > 0 ? doc.subjects : ['Archive', 'MP3'],
+      tags: baseTags,
       license: readArchiveString(meta.licenseurl) || doc.licenseUrl || 'Internet Archive Public MP3',
       downloads: doc.downloads,
       isMp3: true,
@@ -218,7 +254,7 @@ export function matchArchiveFolderFiles(
       archiveFileCount: candidates.length,
     };
 
-    if (match >= 22 || isRelevantMusicTrack(track, effectiveQuery)) {
+    if (match >= 22 || folderMatchScore >= 24 || isRelevantMusicTrack(track, effectiveQuery)) {
       out.push(track);
     }
   }

@@ -9,7 +9,7 @@ import {
   matchArchiveFolderInWorker,
   parseFullFolderInWorker,
 } from './searchWorkerPool';
-import { normalizeSearchQuery, Track } from './types';
+import { expandQueryVariants, normalizeSearchQuery, Track } from './types';
 
 async function fetchWithTimeout(
   url: string,
@@ -58,14 +58,28 @@ function buildQuery(query: string, tag?: string): string {
     return parts.join(' AND ');
   }
 
-  // Broad metadata search (title, creator, description, tracklist) so individual songs inside albums match.
+  // Broad metadata search with spelling variants (e.g. das/dass, ataullah/attaullah, anup/anoop)
+  // so individual songs inside albums and alternate spellings are found.
   if (cleanQ) {
     const words = cleanQ.split(/\s+/).filter((w) => w.length >= 2);
     if (words.length > 1) {
-      parts.push(`("${cleanQ}" OR (${words.join(' AND ')}))`);
+      const wordGroups = words.map((w) => {
+        const variants = expandQueryVariants(w);
+        return variants.length > 1 ? `(${variants.map((v) => `"${v}"`).join(' OR ')})` : `"${w}"`;
+      });
+      parts.push(`("${cleanQ}" OR (${wordGroups.join(' AND ')}))`);
     } else {
-      parts.push(`(title:("${cleanQ}") OR creator:("${cleanQ}") OR "${cleanQ}")`);
+      const variants = expandQueryVariants(cleanQ);
+      const varExpr = variants.map((v) => `"${v}"`).join(' OR ');
+      parts.push(`(title:(${varExpr}) OR creator:(${varExpr}) OR (${varExpr}))`);
     }
+    return parts.join(' AND ');
+  }
+
+  if (!cleanQ && effectiveLower === 'evergreen') {
+    parts.push(
+      '(title:("evergreen" OR "kishore kumar" OR "lata mangeshkar" OR "mohammed rafi" OR "mohd rafi" OR "mukesh" OR "asha bhosle" OR "kumar sanu" OR "udit narayan" OR "alka yagnik" OR "old hindi" OR "sadabahar") OR creator:("kishore kumar" OR "lata mangeshkar" OR "mohammed rafi" OR "mukesh" OR "asha bhosle" OR "kumar sanu" OR "udit narayan" OR "alka yagnik"))'
+    );
     return parts.join(' AND ');
   }
 
@@ -74,12 +88,16 @@ function buildQuery(query: string, tag?: string): string {
       parts.push(
         '(title:(ghazal OR "mehdi hassan" OR "ghulam ali" OR "jagjit singh" OR "farida khanum") OR subject:(ghazal))'
       );
+    } else if (cleanTag.toLowerCase() === 'evergreen') {
+      parts.push(
+        '(title:("evergreen" OR "kishore kumar" OR "lata mangeshkar" OR "mohammed rafi" OR "mukesh" OR "asha bhosle" OR "kumar sanu" OR "alka yagnik" OR "old hindi"))'
+      );
     } else {
       parts.push(`(title:("${cleanTag}") OR subject:("${cleanTag}"))`);
     }
   } else {
     parts.push(
-      '(title:("mehdi hassan" OR "ghulam ali" OR "farida khanum" OR "nusrat" OR "jagjit singh" OR "bollywood" OR "ghazal" OR "qawwali"))'
+      '(title:("evergreen" OR "kishore kumar" OR "lata mangeshkar" OR "mohammed rafi" OR "mukesh" OR "kumar sanu" OR "alka yagnik" OR "mehdi hassan" OR "ghulam ali" OR "jagjit singh" OR "old hindi"))'
     );
   }
 
@@ -362,6 +380,53 @@ export async function searchArchiveTracksDeep(
     );
 
     if (out.length >= targetMinMatches) break;
+  }
+
+  // Relaxed surname/distinctive-word fallback when a multi-word typo (e.g. "ajit jalota" -> "jalota",
+  // "attaullah khna" -> "attaullah") yielded very few tracks from the strict AND search.
+  if (startPage === 1 && hasUserQuery && out.length < 4 && !signal?.aborted) {
+    const cleanQ = normalizeSearchQuery(query);
+    const words = cleanQ.split(/\s+/).filter((w) => w.length >= 4);
+    const genericWords = new Set(['kumar', 'singh', 'khan', 'shah', 'begum', 'song', 'songs', 'music', 'hindi', 'urdu', 'ghazal']);
+    const distinctive = words
+      .filter((w) => !genericWords.has(w))
+      .sort((a, b) => b.length - a.length);
+    const focusWord = distinctive[0];
+    if (focusWord && words.length >= 2) {
+      const variants = expandQueryVariants(focusWord);
+      const fbQuery = `mediatype:(audio) AND -identifier:(gov.uscourts) AND -title:(quran OR interview OR podcast OR lecture OR sermon OR sholawat) AND (${variants
+        .map((v) => `"${v}"`)
+        .join(' OR ')})`;
+      onProgress?.(`Expanding search for "${focusWord}" across ${threadCount} threads...`);
+      try {
+        const fbPage = await fetchArchiveSearchPage(fbQuery, 1, 20, signal);
+        const fbDocs = fbPage.docs.filter((d) => !seenFolderIds.has(d.identifier));
+        fbDocs.forEach((d) => seenFolderIds.add(d.identifier));
+        if (fbDocs.length > 0 && !signal?.aborted) {
+          await runWithConcurrency(
+            fbDocs,
+            folderConcurrency,
+            async (doc) => {
+              if (signal?.aborted) return;
+              const tracks = await resolveDocWithWorker(doc, effectiveQuery, hasUserQuery, signal);
+              const fresh: Track[] = [];
+              for (const t of tracks) {
+                if (seenUrls.has(t.streamUrl)) continue;
+                seenUrls.add(t.streamUrl);
+                out.push(t);
+                fresh.push(t);
+              }
+              if (fresh.length > 0 && !signal?.aborted) {
+                onPartialTracks?.(fresh);
+              }
+            },
+            signal
+          );
+        }
+      } catch {
+        // Ignore relaxed fallback network failure.
+      }
+    }
   }
 
   const ranked = signal?.aborted

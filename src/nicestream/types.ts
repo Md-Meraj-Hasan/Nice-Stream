@@ -37,6 +37,7 @@ export interface Playlist {
 
 export const DISCOVERY_TAGS = [
   'All',
+  'Evergreen',
   'Pakistani Ghazal',
   'Ghazal',
   'Qawwali',
@@ -91,7 +92,7 @@ export function sourceLabel(source: TrackSource): string {
   }
 }
 
-// Strictly spelling/typo fixes only — NEVER replace artist names or genre words.
+// Strictly spelling/typo fixes only — NEVER replace valid artist names with genre words.
 const TYPO_MAP: Record<string, string> = {
   gazal: 'ghazal',
   gazals: 'ghazal',
@@ -109,7 +110,56 @@ const TYPO_MAP: Record<string, string> = {
   bollywod: 'bollywood',
   pakisani: 'pakistani',
   pakstani: 'pakistani',
+  khna: 'khan',
+  kahn: 'khan',
+  ataulah: 'ataullah',
+  attaulah: 'attaullah',
+  ataulla: 'ataullah',
+  attaulla: 'attaullah',
+  jalotta: 'jalota',
+  chndn: 'chandan',
+  gulam: 'ghulam',
+  jagjeet: 'jagjit',
+  nushrat: 'nusrat',
+  arjit: 'arijit',
+  arijeet: 'arijit',
+  kishor: 'kishore',
+  kisor: 'kishore',
+  rafee: 'rafi',
+  mehmood: 'mahmood',
+  nigham: 'nigam',
+  goshal: 'ghoshal',
+  khanam: 'khanum',
+  udas: 'udhas',
 };
+
+const QUERY_VARIANTS: Record<string, string[]> = {
+  das: ['das', 'dass'],
+  dass: ['das', 'dass'],
+  anup: ['anup', 'anoop'],
+  anoop: ['anup', 'anoop'],
+  ataullah: ['ataullah', 'attaullah'],
+  attaullah: ['ataullah', 'attaullah'],
+  hassan: ['hassan', 'hasan'],
+  hasan: ['hassan', 'hasan'],
+  khanum: ['khanum', 'khanam'],
+  khanam: ['khanum', 'khanam'],
+  mohammed: ['mohammed', 'mohammad', 'mohd'],
+  mohammad: ['mohammed', 'mohammad', 'mohd'],
+  mohd: ['mohammed', 'mohammad', 'mohd'],
+  jagjit: ['jagjit', 'jagjeet'],
+  kishore: ['kishore', 'kishor'],
+  udhas: ['udhas', 'udas'],
+  mahmood: ['mahmood', 'mehmood'],
+  ghulam: ['ghulam', 'gulam'],
+  qawwali: ['qawwali', 'qawali'],
+};
+
+export function expandQueryVariants(word: string): string[] {
+  const clean = (TYPO_MAP[word.toLowerCase()] ?? word.toLowerCase()).trim();
+  if (!clean) return [];
+  return QUERY_VARIANTS[clean] ?? [clean];
+}
 
 const STOP_WORDS = new Set([
   'the',
@@ -241,12 +291,12 @@ export function buildFuzzyWordRegex(rawWord: string): RegExp | null {
       pattern += '(?:f|ph)';
       i += 1;
     } else if (ch === 's') {
-      pattern += 'sh?';
-      i += 1;
+      while (i < w.length && w[i] === 's') i += 1;
+      pattern += 's{1,2}h?';
     } else {
       // Allow optional h after aspirated stops (b,d,g,k,t,c) or single repeated consonant.
       const prev = w[i - 1];
-      if (ch !== prev) pattern += 'bdgkpt'.includes(ch) ? `${ch}h?` : `${ch}+`;
+      if (ch !== prev) pattern += 'bdgkpt'.includes(ch) ? `${ch}h?` : `${ch}{1,2}`;
       i += 1;
     }
   }
@@ -295,15 +345,36 @@ export function matchesFuzzyTerm(haystack: string, word: string): boolean {
     return true;
   }
 
-  // 3. Guarded typo distance for longer words (same starting letter, never on strict genre tags like "hindi").
-  if (!STRICT_WORD_ONLY.has(word.toLowerCase()) && word.length >= 5) {
-    const maxDist = word.length >= 8 ? 2 : 1;
-    const firstChar = word[0].toLowerCase();
+  // 3. Guarded adjacent transposition check for 4+ letter typos (e.g. "khna" -> "khan", "raif" -> "rafi").
+  const lowerWord = word.toLowerCase();
+  if (!STRICT_WORD_ONLY.has(lowerWord) && lowerWord.length >= 4) {
+    const firstChar = lowerWord[0];
+    const hasTransposition = hayWords.some((hw) => {
+      if (hw.length !== lowerWord.length || hw[0] !== firstChar) return false;
+      const diffs: number[] = [];
+      for (let i = 0; i < hw.length; i += 1) {
+        if (hw[i] !== lowerWord[i]) diffs.push(i);
+        if (diffs.length > 2) return false;
+      }
+      return (
+        diffs.length === 2 &&
+        diffs[1] === diffs[0] + 1 &&
+        hw[diffs[0]] === lowerWord[diffs[1]] &&
+        hw[diffs[1]] === lowerWord[diffs[0]]
+      );
+    });
+    if (hasTransposition) return true;
+  }
+
+  // 4. Guarded typo distance for longer words (same starting letter, never on strict genre tags like "hindi").
+  if (!STRICT_WORD_ONLY.has(lowerWord) && lowerWord.length >= 5) {
+    const maxDist = lowerWord.length >= 8 ? 2 : 1;
+    const firstChar = lowerWord[0];
     return hayWords.some(
       (hw) =>
         hw[0] === firstChar &&
         hw.length >= 4 &&
-        boundedEditDistance(word.toLowerCase(), hw, maxDist) <= maxDist
+        boundedEditDistance(lowerWord, hw, maxDist) <= maxDist
     );
   }
   return false;
@@ -357,6 +428,13 @@ export function isRelevantMusicTrack(track: Track, rawQuery: string): boolean {
     );
   }
 
+  // Evergreen Bollywood radio matching across classic golden-era and 90s legends.
+  if (cleanQ === 'evergreen' || cleanQ === 'evergreen bollywood' || cleanQ === 'evergreen songs') {
+    return /(evergreen|kishore\s*kumar|lata\s*mangeshkar|moh(?:ammed|d\.?|ammad)\s*rafi|mukesh|asha\s*bhosle|r\.?\s*d\.?\s*burman|s\.?\s*d\.?\s*burman|hemant\s*kumar|manna\s*dey|talat\s*mahmood|jagjit\s*singh|kumar\s*sanu|udit\s*narayan|alka\s*yagnik|sonu\s*nigam|anuradha\s*paudwal|kavita\s*krishnamurthy|abhijeet|old\s*hindi|retro\s*bollywood|golden\s*era|classic\s*bollywood|bollywood\s*(?:60s|70s|80s|90s)|(?:60s|70s|80s|90s)\s*hindi|classic\s*hindi|purane\s*gane|sadabahar)/i.test(
+      haystack
+    );
+  }
+
   // Exact or spaceless full phrase match catches titles like "TumHiHo" / "LagJaGale" / "ChupkeChupke".
   const compactQ = compactAlphaNum(cleanQ);
   const compactHay = compactAlphaNum(`${title} ${artist}`);
@@ -378,14 +456,28 @@ export function isRelevantMusicTrack(track: Track, rawQuery: string): boolean {
     );
   }
 
-  // Multi-word song title: exact phrase OR enough smart/regex/phonetic word matches.
+  // Multi-word song/artist query: exact phrase OR enough smart/regex/phonetic word matches.
   if (haystack.includes(cleanQ)) return true;
   let hits = 0;
+  let distinctiveExactHit = false;
+  const genericWords = new Set(['kumar', 'singh', 'khan', 'ali', 'shah', 'begum', 'bai', 'ji', 'sahab', 'saheb', 'devi', 'das', 'dass', 'sharma', 'verma', 'mishra', 'kapoor']);
   for (const term of terms) {
-    if (matchesTermSmart(haystack, term)) hits += 1;
+    if (matchesTermSmart(haystack, term)) {
+      hits += 1;
+      if (term.length >= 5 && !genericWords.has(term) && !STRICT_WORD_ONLY.has(term)) {
+        // Also verify whole/variant match on title or artist so "ajit jalota" matches "Anup Jalota"
+        // and "attaullah khna" matches "Attaullah Khan".
+        const variants = expandQueryVariants(term);
+        if (variants.some((v) => containsWholeWord(`${title} ${artist} ${tags}`, v) || matchesFuzzyTerm(`${title} ${artist}`, v))) {
+          distinctiveExactHit = true;
+        }
+      }
+    }
   }
   const required = Math.min(terms.length, Math.max(2, Math.ceil(terms.length * 0.55)));
-  return hits >= required;
+  if (hits >= required) return true;
+  if (terms.length === 2 && distinctiveExactHit && hits >= 1) return true;
+  return false;
 }
 
 export function sortTracksByQuality(tracks: Track[]): Track[] {
@@ -427,13 +519,22 @@ function trackRelevanceScore(track: Track, query: string): number {
   const cleanQ = normalizeSearchQuery(query);
   if (!cleanQ) {
     if (
-      /(ghazal|sufi|qawwali|hindi|urdu|punjabi|classical|hindustani|bollywood|mehdi hassan|ghulam ali|farida khanum|nusrat|jagjit)/i.test(
+      /(evergreen|kishore|lata|rafi|mukesh|asha bhosle|kumar sanu|udit narayan|alka yagnik|old hindi|sadabahar|ghazal|mehdi hassan|ghulam ali|farida khanum|jagjit|bollywood|qawwali|sufi)/i.test(
         haystack
       )
     ) {
       score += 20;
     }
     return score;
+  }
+
+  if (cleanQ === 'evergreen' || cleanQ === 'evergreen bollywood' || cleanQ === 'evergreen songs') {
+    if (/(kishore|lata|rafi|mukesh|asha bhosle|burman|kumar sanu|udit narayan|alka yagnik)/i.test(haystack)) {
+      score += 55;
+    }
+    if (/(evergreen|sadabahar|golden era|retro|old hindi|classic bollywood|90s|80s|70s|60s)/i.test(haystack)) {
+      score += 35;
+    }
   }
 
   const compactQ = compactAlphaNum(cleanQ);

@@ -197,7 +197,16 @@ export async function searchAudiusTracksDeep(
 
   let queryBatch: string[];
   if (!normalizedQ && !cleanTag) {
-    queryBatch = ['qawwali', 'bollywood', 'mehdi hassan', 'punjabi'];
+    queryBatch = [
+      'evergreen bollywood',
+      'kishore kumar',
+      'lata mangeshkar',
+      'mohammed rafi',
+      'mehdi hassan',
+      'ghulam ali',
+    ];
+  } else if (lowerEffective === 'evergreen' || lowerEffective === 'evergreen bollywood') {
+    queryBatch = ['evergreen bollywood', 'kishore kumar', 'lata mangeshkar', 'mohammed rafi', 'kumar sanu', 'old hindi'];
   } else if (lowerEffective === 'pakistani ghazal' || lowerEffective === 'urdu ghazal') {
     queryBatch = ['mehdi hassan', 'ghulam ali', 'farida khanum', 'urdu ghazal'];
   } else if (lowerEffective === 'ghazal') {
@@ -284,12 +293,18 @@ export async function searchAudiusTracksDeep(
     hasMore = anyOk && anyFullLast;
   }
 
-  // Fallback for multi-word Roman-Hindi song titles when still low on matches.
+  // Fallback for multi-word Roman-Hindi titles and artist typos (e.g. "ajit jalota" -> "jalota", "chandan dass" -> "chandan das").
   const words = normalizedQ.split(/\s+/).filter((w) => w.length >= 2);
-  if (startOffset === 0 && combined.length < 3 && words.length >= 2 && !signal?.aborted) {
-    const fallbackQueries = [words.slice(0, 2).join(' '), words.join('')].filter(
-      (fq, idx, arr) => fq !== normalizedQ && arr.indexOf(fq) === idx
-    );
+  if (startOffset === 0 && combined.length < 4 && words.length >= 2 && !signal?.aborted) {
+    const genericWords = new Set(['kumar', 'singh', 'khan', 'shah', 'begum', 'song', 'songs', 'music', 'hindi', 'urdu', 'ghazal']);
+    const distinctive = words
+      .filter((w) => w.length >= 4 && !genericWords.has(w))
+      .sort((a, b) => b.length - a.length)[0];
+    const fallbackQueries = [
+      words.slice(0, 2).join(' '),
+      words.join(''),
+      ...(distinctive ? [distinctive] : []),
+    ].filter((fq, idx, arr) => fq !== normalizedQ && arr.indexOf(fq) === idx);
     await Promise.allSettled(
       fallbackQueries.map(async (fq) => {
         const res = await fetchAudiusQuery(base, fq, 20, 0, signal);

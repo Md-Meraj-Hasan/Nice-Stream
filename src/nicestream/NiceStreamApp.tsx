@@ -20,7 +20,6 @@ import {
   Smartphone,
   Sun,
   Trash2,
-  Video,
   Volume2,
   VolumeX,
   X,
@@ -30,8 +29,6 @@ import {
 import { searchArchiveTracksDeep } from './archiveClient';
 import { searchAudiusTracksDeep } from './audiusClient';
 import ArchiveFolderModal from './ArchiveFolderModal';
-import YouTubePanel from './YouTubePanel';
-import { YouTubeTrackItem } from './youtubeClient';
 import {
   cacheTrackOffline,
   deleteCachedTrack,
@@ -62,7 +59,7 @@ import {
   Track,
 } from './types';
 
-type TabId = 'home' | 'youtube' | 'favorites' | 'downloads';
+type TabId = 'home' | 'favorites' | 'downloads';
 
 function TrackArtwork({
   url,
@@ -114,7 +111,7 @@ export default function NiceStreamApp() {
   const [theme, setTheme] = useState<'dark' | 'light'>(loadTheme);
   const [activeTab, setActiveTab] = useState<TabId>('home');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
-  const [selectedTag, setSelectedTag] = useState<DiscoveryTag>('All');
+  const [selectedTag, setSelectedTag] = useState<DiscoveryTag>('Evergreen');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [phonePreview, setPhonePreview] = useState(false);
@@ -137,7 +134,6 @@ export default function NiceStreamApp() {
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [activeYouTubeVideo, setActiveYouTubeVideo] = useState<YouTubeTrackItem | null>(null);
 
   // Audio playback state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -193,6 +189,7 @@ export default function NiceStreamApp() {
   const searchAbortRef = useRef<AbortController | null>(null);
   const audiusCursorRef = useRef({ offset: 0, hasMore: false });
   const archiveCursorRef = useRef({ page: 1, hasMore: false });
+  const evergreenRadioRef = useRef(false);
 
   const loadCatalog = useCallback(async (append = false) => {
     if (append && isLoadingMore) return;
@@ -268,6 +265,14 @@ export default function NiceStreamApp() {
         }
         return rankTracksForSearch(merged, effectiveQuery);
       });
+      if (evergreenRadioRef.current && selectedTag === 'Evergreen' && !debouncedQuery && filteredFresh.length > 0) {
+        setQueue((prevQueue) => {
+          const seenIds = new Set(prevQueue.map((t) => t.id));
+          const seenUrls = new Set(prevQueue.map((t) => t.streamUrl));
+          const additions = filteredFresh.filter((t) => !seenIds.has(t.id) && !seenUrls.has(t.streamUrl));
+          return additions.length > 0 ? [...prevQueue, ...additions] : prevQueue;
+        });
+      }
       if (filteredFresh.length > 0 && !append) {
         setIsLoading(false);
       }
@@ -438,17 +443,11 @@ export default function NiceStreamApp() {
     [downloadIds, recordPlayed]
   );
 
-  const handleSelectYouTubeVideo = useCallback((video: YouTubeTrackItem | null) => {
-    if (video && audioRef.current) {
-      audioRef.current.pause();
-      setIsPlaying(false);
-    }
-    setActiveYouTubeVideo(video);
-  }, []);
-
   const playTrack = useCallback(
-    (track: Track, contextList: Track[]) => {
-      setActiveYouTubeVideo(null);
+    (track: Track, contextList: Track[], enableEvergreenRadio = false) => {
+      evergreenRadioRef.current =
+        enableEvergreenRadio ||
+        (activeTab === 'home' && selectedTag === 'Evergreen' && !debouncedQuery);
       if (currentTrack?.id === track.id && audioRef.current) {
         if (isPlaying) {
           audioRef.current.pause();
@@ -471,17 +470,28 @@ export default function NiceStreamApp() {
       setCurrentIndex(idx);
       void loadAndPlayAt(finalQueue, idx);
     },
-    [currentTrack, isPlaying, loadAndPlayAt]
+    [currentTrack, isPlaying, loadAndPlayAt, activeTab, selectedTag, debouncedQuery]
   );
 
   const skipNext = useCallback(() => {
     if (queue.length === 0) return;
+    if (
+      evergreenRadioRef.current &&
+      hasMoreResults &&
+      !isLoadingMore &&
+      queue.length - currentIndex <= 3
+    ) {
+      void loadCatalog(true);
+    }
     if (currentIndex + 1 < queue.length) {
       const nextIdx = currentIndex + 1;
       setCurrentIndex(nextIdx);
       void loadAndPlayAt(queue, nextIdx);
+    } else if (evergreenRadioRef.current && queue.length > 0) {
+      setCurrentIndex(0);
+      void loadAndPlayAt(queue, 0);
     }
-  }, [queue, currentIndex, loadAndPlayAt]);
+  }, [queue, currentIndex, loadAndPlayAt, hasMoreResults, isLoadingMore, loadCatalog]);
 
   const skipPrev = useCallback(() => {
     if (queue.length === 0) return;
@@ -504,7 +514,6 @@ export default function NiceStreamApp() {
       audio.pause();
       setIsPlaying(false);
     } else {
-      setActiveYouTubeVideo(null);
       void audio.play();
       setIsPlaying(true);
     }
@@ -702,30 +711,28 @@ export default function NiceStreamApp() {
             <Music className="h-3.5 w-3.5 text-[#ff4d5a] -mt-2" aria-hidden="true" />
           </button>
 
-          {activeTab !== 'youtube' && (
-            <div className="ml-1">
-              <select
-                value={sourceFilter}
-                onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
-                aria-label="Filter audio source"
-                className={`h-8 px-2.5 text-xs font-medium rounded-lg border outline-none cursor-pointer ${
-                  isDark
-                    ? 'bg-[#171720] border-[#2c2c38] text-slate-200'
-                    : 'bg-white border-slate-300 text-slate-800'
-                }`}
-              >
-                <option value="all">All Sources</option>
-                <option value="audius">Audius</option>
-                <option value="archive">Internet Archive</option>
-              </select>
-            </div>
-          )}
+          <div className="ml-1">
+            <select
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
+              aria-label="Filter audio source"
+              className={`h-8 px-2.5 text-xs font-medium rounded-lg border outline-none cursor-pointer ${
+                isDark
+                  ? 'bg-[#171720] border-[#2c2c38] text-slate-200'
+                  : 'bg-white border-slate-300 text-slate-800'
+              }`}
+            >
+              <option value="all">All Sources</option>
+              <option value="audius">Audius</option>
+              <option value="archive">Internet Archive</option>
+            </select>
+          </div>
 
           <div className="flex-1" />
 
           {!phonePreview && (
             <nav className="hidden md:flex items-center gap-6 mr-3 text-sm font-medium">
-              {(['home', 'youtube', 'favorites', 'downloads'] as TabId[]).map((tab) => (
+              {(['home', 'favorites', 'downloads'] as TabId[]).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -736,7 +743,7 @@ export default function NiceStreamApp() {
                       : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                   }`}
                 >
-                  {tab === 'home' ? 'Discover' : tab === 'youtube' ? 'YouTube' : tab}
+                  {tab === 'home' ? 'Discover' : tab}
                 </button>
               ))}
             </nav>
@@ -780,14 +787,6 @@ export default function NiceStreamApp() {
             : 'max-w-[1280px] w-full mx-auto px-4 sm:px-6 pt-5 pb-32 grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-8 items-start'
         }`}
       >
-        {activeTab === 'youtube' ? (
-          <YouTubePanel
-            isDark={isDark}
-            phonePreview={phonePreview}
-            activeVideo={activeYouTubeVideo}
-            onSelectVideo={handleSelectYouTubeVideo}
-          />
-        ) : (
         <section className="min-w-0">
           {activeTab === 'home' && (
             <>
@@ -858,22 +857,40 @@ export default function NiceStreamApp() {
                 {activeTab === 'home'
                   ? debouncedQuery
                     ? `Results for "${debouncedQuery}"`
-                    : 'Trending in India & Pakistan'
+                    : selectedTag === 'Evergreen'
+                      ? 'Evergreen Bollywood Hits'
+                      : 'Trending in India & Pakistan'
                   : activeTab === 'favorites'
                     ? 'Favorites'
                     : 'Offline Downloads'}
               </h1>
             </div>
             {activeTab === 'home' && (
-              <button
-                type="button"
-                onClick={() => void loadCatalog(false)}
-                aria-label="Refresh tracks"
-                className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">Refresh</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {selectedTag === 'Evergreen' && !debouncedQuery && activeList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      evergreenRadioRef.current = true;
+                      playTrack(activeList[0], activeList, true);
+                      showNotice('Playing nonstop Evergreen Bollywood hits.');
+                    }}
+                    className="h-8 px-3 rounded-lg bg-[#ff4d5a] hover:bg-[#e53e4b] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>Play All</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadCatalog(false)}
+                  aria-label="Refresh tracks"
+                  className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">Refresh</span>
+                </button>
+              </div>
             )}
           </div>
 
@@ -1112,7 +1129,6 @@ export default function NiceStreamApp() {
             </div>
           )}
         </section>
-        )}
 
         {/* Desktop Sticky Now Playing & Queue Panel */}
         {!phonePreview && (
@@ -1229,7 +1245,7 @@ export default function NiceStreamApp() {
       </main>
 
       {/* Docked Mini Player */}
-      {currentTrack && !activeYouTubeVideo && (
+      {currentTrack && (
         <div
           className={`${
             phonePreview ? 'px-2.5 pb-2' : 'fixed bottom-[64px] md:bottom-0 left-0 right-0 z-30'
@@ -1383,7 +1399,6 @@ export default function NiceStreamApp() {
         {(
           [
             { id: 'home', label: 'Home', Icon: Home },
-            { id: 'youtube', label: 'YouTube', Icon: Video },
             { id: 'favorites', label: 'Favorites', Icon: Heart },
             { id: 'downloads', label: 'Downloads', Icon: Download },
           ] as const
