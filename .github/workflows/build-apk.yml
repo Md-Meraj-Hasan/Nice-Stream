@@ -1,0 +1,263 @@
+name: Build Nice App Factory & Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-web:
+    name: Verify & Package Nice App Factory
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Run automated engineering & anti-fake verification
+        run: npx tsx scripts/verify-engineering.ts
+
+      - name: Build production bundle & repo ZIP
+        run: npm run build
+
+      - name: Upload Web Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nice-App-Factory-Dist
+          path: dist/
+          retention-days: 30
+
+  build-android-apk:
+    name: Build Capacitor Android Debug APK
+    runs-on: ubuntu-latest
+    needs: build-web
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java JDK 21 (Required by Capacitor 8)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK (API 36)
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Install dependencies & Capacitor 8 Android
+        run: |
+          npm install --legacy-peer-deps
+          npm install --save @capacitor/cli@^8.0.0 @capacitor/android@^8.0.0 --legacy-peer-deps
+          npx vite build
+
+      - name: Add & sync Capacitor Android platform
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          android_ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android_ns)
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          name_attr = "{" + android_ns + "}name"
+          activity = None
+          for candidate in root.findall(".//activity"):
+              for intent in candidate.findall("intent-filter"):
+                  actions = [item.get(name_attr) for item in intent.findall("action")]
+                  categories = [item.get(name_attr) for item in intent.findall("category")]
+                  if "android.intent.action.MAIN" in actions and "android.intent.category.LAUNCHER" in categories:
+                      activity = candidate
+                      break
+              if activity is not None:
+                  break
+          if activity is None:
+              activity = next((item for item in root.findall(".//activity") if item.get(name_attr, "").endswith("MainActivity")), None)
+          if activity is None:
+              raise SystemExit("Could not locate the launcher activity in AndroidManifest.xml")
+          activity.set("{" + android_ns + "}launchMode", "singleTask")
+          activity.set("{" + android_ns + "}exported", "true")
+          has_oauth_filter = False
+          for intent in activity.findall("intent-filter"):
+              for data in intent.findall("data"):
+                  if data.get("{" + android_ns + "}scheme") == "com.niceappfactory.studio" and data.get("{" + android_ns + "}host") == "oauth":
+                      has_oauth_filter = True
+          if not has_oauth_filter:
+              intent = ET.SubElement(activity, "intent-filter")
+              ET.SubElement(intent, "action", {name_attr: "android.intent.action.VIEW"})
+              ET.SubElement(intent, "category", {name_attr: "android.intent.category.DEFAULT"})
+              ET.SubElement(intent, "category", {name_attr: "android.intent.category.BROWSABLE"})
+              ET.SubElement(intent, "data", {
+                  "{" + android_ns + "}scheme": "com.niceappfactory.studio",
+                  "{" + android_ns + "}host": "oauth",
+                  "{" + android_ns + "}path": "/callback",
+              })
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          PY
+          # Inject Play-Protect-safe MobileBuilderPlugin (SAF file manager, temp cleanup, local GGUF status).
+          # Intentionally excludes REQUEST_INSTALL_PACKAGES, Termux/Shizuku package queries,
+          # OnDeviceApkCompiler (DexClassLoader/ProcessBuilder), and ToolchainDownloader (remote JAR downloads),
+          # because that combination triggers Google Play Protect "Harmful app blocked" alerts on sideloaded APKs.
+          python3 - <<'PY'
+          import shutil
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          plugin_src = Path("scripts/android-native/MobileBuilderPlugin.java")
+          if plugin_src.exists():
+              plugin_dir = Path("android/app/src/main/java/com/niceappfactory/studio/plugins")
+              plugin_dir.mkdir(parents=True, exist_ok=True)
+              for jf in ("MobileBuilderPlugin.java", "LocalLlmEngine.java"):
+                  src_file = Path("scripts/android-native") / jf
+                  if src_file.exists():
+                      shutil.copy2(src_file, plugin_dir / jf)
+
+              main_act = Path("android/app/src/main/java/com/niceappfactory/studio/MainActivity.java")
+              if main_act.exists():
+                  src = main_act.read_text(encoding="utf-8")
+                  if "MobileBuilderPlugin" not in src:
+                      src = src.replace(
+                          "import com.getcapacitor.BridgeActivity;",
+                          "import com.getcapacitor.BridgeActivity;\nimport android.os.Bundle;\nimport android.webkit.CookieManager;\nimport com.niceappfactory.studio.plugins.MobileBuilderPlugin;"
+                      )
+                      src = src.replace(
+                          "public class MainActivity extends BridgeActivity {}",
+                          "public class MainActivity extends BridgeActivity {\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(MobileBuilderPlugin.class);\n        super.onCreate(savedInstanceState);\n        if (getBridge() != null && getBridge().getWebView() != null) {\n            CookieManager.getInstance().setAcceptThirdPartyCookies(getBridge().getWebView(), true);\n        }\n    }\n}"
+                      )
+                      main_act.write_text(src, encoding="utf-8")
+
+              manifest = Path("android/app/src/main/AndroidManifest.xml")
+              android_ns = "http://schemas.android.com/apk/res/android"
+              ET.register_namespace("android", android_ns)
+              tree = ET.parse(manifest)
+              root = tree.getroot()
+              name_attr = "{" + android_ns + "}name"
+
+              # Ensure high-risk sideload permissions are absent
+              for perm in list(root.findall("uses-permission")):
+                  if perm.get(name_attr) == "android.permission.REQUEST_INSTALL_PACKAGES":
+                      root.remove(perm)
+
+              # Enforce safe application security defaults
+              app_el = root.find("application")
+              if app_el is not None:
+                  app_el.set("{" + android_ns + "}allowBackup", "false")
+                  app_el.set("{" + android_ns + "}usesCleartextTraffic", "false")
+
+              tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          PY
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK_DIR" ]; then
+            echo "ERROR: ANDROID_HOME / ANDROID_SDK_ROOT not found"
+            exit 1
+          fi
+          echo "sdk.dir=${SDK_DIR}" > android/local.properties
+
+      - name: Play Protect Static Safety Check
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          PLUGINS_DIR="android/app/src/main/java/com/niceappfactory/studio/plugins"
+          if grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
+            echo "ERROR: REQUEST_INSTALL_PACKAGES must not be present in AndroidManifest.xml"
+            exit 1
+          fi
+          if grep -rnE "DexClassLoader|ACTION_MANAGE_UNKNOWN_APP_SOURCES|ProcessBuilder" "$PLUGINS_DIR"; then
+            echo "ERROR: High-risk dynamic code loading / installer API detected in APK plugins"
+            exit 1
+          fi
+          echo "Play Protect static safety check passed."
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Compile APK & Verify Artifact
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/build-diagnostics"
+          chmod +x gradlew
+          set -o pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Signing Release APK using configured GitHub Secrets keystore..."
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > app/release-keystore.jks
+            ./gradlew assembleRelease --no-daemon --stacktrace \
+              -Pandroid.injected.signing.store.file="$PWD/app/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD" \
+              2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
+            rm -f app/release-keystore.jks
+            APK="app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "No release keystore secrets configured; compiling Play-Protect-hardened Debug APK..."
+            ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-diagnostics/gradle-build.log"
+            APK="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+          if [ ! -s "$APK" ]; then
+            echo "ERROR: APK missing or empty" | tee -a "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log"
+            exit 1
+          fi
+          cp -f "$APK" "$GITHUB_WORKSPACE/build-diagnostics/Nice-App-Factory.apk"
+          echo "BUILT_APK_PATH=$APK" >> "$GITHUB_ENV"
+          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS="${SDK_DIR}/build-tools/36.0.0"
+          echo "APK: $APK" | tee "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log"
+          echo "SHA256: $(sha256sum "$APK" | awk '{print $1}')" | tee -a "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log"
+          echo "SizeBytes: $(stat -c%s "$APK")" | tee -a "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log"
+          if [ -x "${BUILD_TOOLS}/aapt" ]; then
+            "${BUILD_TOOLS}/aapt" dump badging "$APK" | head -n 8 | tee -a "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log"
+          fi
+          if [ -x "${BUILD_TOOLS}/apksigner" ]; then
+            "${BUILD_TOOLS}/apksigner" verify --print-certs "$APK" >> "$GITHUB_WORKSPACE/build-diagnostics/apk-verify.log" 2>&1
+          fi
+
+      - name: Upload Android APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nice-App-Factory-Debug-APK
+          path: build-diagnostics/Nice-App-Factory.apk
+          retention-days: 30
+
+      - name: Upload Build Logs & Verification Diagnostics (Always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nice-App-Factory-Build-Diagnostics
+          path: build-diagnostics/
+          retention-days: 30
