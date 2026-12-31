@@ -154,7 +154,7 @@ class NiceStreamAudioHandler extends BaseAudioHandler
         initialIndex: safeIndex,
         initialPosition: Duration.zero,
       );
-      await _applyVoiceClarityPreset();
+      await _applySpotifyStylePreset();
       final target = _queueTracks[safeIndex];
       mediaItem.add(_toMediaItem(target));
       _currentTrackController.add(target);
@@ -172,18 +172,18 @@ class NiceStreamAudioHandler extends BaseAudioHandler
       for (final band in parameters.bands) {
         final hz = band.centerFrequency;
         final gain = hz < 120
-            ? 0.5
+            ? 0.4
             : hz < 350
-                ? 0.8
+                ? 0.3
                 : hz < 900
-                    ? 0.3
+                    ? 0.2
                     : hz < 1800
-                        ? 0.2
+                        ? 0.4
                         : hz < 5000
-                            ? -0.8
+                            ? 0.5
                             : hz < 10000
-                                ? -1.2
-                                : -0.8;
+                                ? -0.3
+                                : -0.6;
         await band.setGain(gain.clamp(parameters.minDecibels, parameters.maxDecibels).toDouble());
       }
     } catch (_) {
