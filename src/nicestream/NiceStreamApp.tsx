@@ -31,6 +31,11 @@ import { searchAudiusTracksDeep } from './audiusClient';
 import ArchiveFolderModal from './ArchiveFolderModal';
 import { fetchRelatedTracks } from './relatedRadio';
 import {
+  registerMediaSessionHandlers,
+  syncMediaMetadata,
+  syncMediaPlaybackPosition,
+} from './mediaSessionBridge';
+import {
   cacheTrackOffline,
   deleteCachedTrack,
   getCachedBlobUrl,
@@ -633,11 +638,15 @@ export default function NiceStreamApp() {
   }, [currentTrack, isPlaying]);
 
   const handleSeek = useCallback((value: number) => {
-    if (audioRef.current) {
-      audioRef.current.currentTime = value;
-      setPositionSec(value);
+    const audio = audioRef.current;
+    if (audio) {
+      const dur = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : durationSec;
+      const clamped = dur > 0 ? Math.min(Math.max(0, value), dur) : Math.max(0, value);
+      audio.currentTime = clamped;
+      setPositionSec(clamped);
+      syncMediaPlaybackPosition(!audio.paused, clamped, dur);
     }
-  }, []);
+  }, [durationSec]);
 
   const handleStreamError = useCallback(() => {
     const active = currentTrack;
@@ -662,23 +671,74 @@ export default function NiceStreamApp() {
     }
   }, [currentTrack, queue, currentIndex, loadAndPlayAt, showNotice]);
 
-  // Media Session API for lock-screen / headset controls
+  // Keep latest handlers in refs so background/lock-screen media buttons never hit stale closures.
+  const mediaHandlersRef = useRef({
+    play: () => {},
+    pause: () => {},
+    prev: () => {},
+    next: () => {},
+    seekTo: (_sec: number) => {},
+    seekBy: (_delta: number) => {},
+    stop: () => {},
+  });
+  const lastMediaPosSyncRef = useRef(0);
+
+  mediaHandlersRef.current = {
+    play: () => {
+      const audio = audioRef.current;
+      if (!audio || !currentTrack) return;
+      void audio.play();
+      setIsPlaying(true);
+      syncMediaPlaybackPosition(true, audio.currentTime || 0, audio.duration || durationSec || 0);
+    },
+    pause: () => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      audio.pause();
+      setIsPlaying(false);
+      syncMediaPlaybackPosition(false, audio.currentTime || 0, audio.duration || durationSec || 0);
+    },
+    prev: () => skipPrev(),
+    next: () => skipNext(),
+    seekTo: (sec: number) => handleSeek(sec),
+    seekBy: (delta: number) => {
+      const audio = audioRef.current;
+      if (!audio) return;
+      handleSeek((audio.currentTime || 0) + delta);
+    },
+    stop: () => {
+      const audio = audioRef.current;
+      if (audio) {
+        audio.pause();
+        audio.currentTime = 0;
+      }
+      setIsPlaying(false);
+      setPositionSec(0);
+      syncMediaMetadata(null, false, 0, 0);
+    },
+  };
+
+  // Register MediaSession + optional native Android foreground service action handlers once.
   useEffect(() => {
-    if (!('mediaSession' in navigator) || !currentTrack) return;
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: currentTrack.title,
-      artist: currentTrack.artist,
-      album: `${sourceLabel(currentTrack.source)} · MP3 ${qualityBadge(currentTrack.quality, currentTrack.bitrateKbps)}`,
-      artwork: currentTrack.artworkUrl ? [{ src: currentTrack.artworkUrl, sizes: '480x480' }] : [],
+    return registerMediaSessionHandlers({
+      onPlay: () => mediaHandlersRef.current.play(),
+      onPause: () => mediaHandlersRef.current.pause(),
+      onPrev: () => mediaHandlersRef.current.prev(),
+      onNext: () => mediaHandlersRef.current.next(),
+      onSeekTo: (sec) => mediaHandlersRef.current.seekTo(sec),
+      onSeekBy: (delta) => mediaHandlersRef.current.seekBy(delta),
+      onStop: () => mediaHandlersRef.current.stop(),
     });
-    navigator.mediaSession.setActionHandler('play', () => togglePlayPause());
-    navigator.mediaSession.setActionHandler('pause', () => togglePlayPause());
-    navigator.mediaSession.setActionHandler('previoustrack', () => skipPrev());
-    navigator.mediaSession.setActionHandler('nexttrack', () => skipNext());
-    navigator.mediaSession.setActionHandler('seekto', (details) => {
-      if (typeof details.seekTime === 'number') handleSeek(details.seekTime);
-    });
-  }, [currentTrack, togglePlayPause, skipPrev, skipNext, handleSeek]);
+  }, []);
+
+  // Sync rich metadata, playbackState, and artwork to lock-screen / notification popup.
+  useEffect(() => {
+    const dur = durationSec > 0 ? durationSec : currentTrack?.durationSeconds || 0;
+    syncMediaMetadata(currentTrack, isPlaying, positionSec, dur);
+    if (currentTrack && dur > 0) {
+      syncMediaPlaybackPosition(isPlaying, positionSec, dur);
+    }
+  }, [currentTrack, isPlaying]);
 
   const toggleFavorite = useCallback((track: Track) => {
     setFavorites((prev) => {
@@ -771,29 +831,57 @@ export default function NiceStreamApp() {
       <audio
         ref={audioRef}
         preload="auto"
-        onTimeUpdate={(e) => setPositionSec(e.currentTarget.currentTime)}
+        playsInline
+        onTimeUpdate={(e) => {
+          const cur = e.currentTarget.currentTime;
+          setPositionSec(cur);
+          const now = Date.now();
+          if (now - lastMediaPosSyncRef.current >= 900) {
+            lastMediaPosSyncRef.current = now;
+            const dur =
+              Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+                ? e.currentTarget.duration
+                : currentTrack?.durationSeconds || 0;
+            syncMediaPlaybackPosition(!e.currentTarget.paused, cur, dur);
+          }
+        }}
         onDurationChange={(e) => {
           const d = e.currentTarget.duration;
-          if (Number.isFinite(d) && d > 0) setDurationSec(d);
+          if (Number.isFinite(d) && d > 0) {
+            setDurationSec(d);
+            syncMediaPlaybackPosition(!e.currentTarget.paused, e.currentTarget.currentTime || 0, d);
+          }
         }}
         onProgress={(e) => {
           const b = e.currentTarget.buffered;
           if (b.length > 0) setBufferedSec(b.end(b.length - 1));
         }}
         onWaiting={() => setIsBuffering(true)}
-        onPlaying={() => {
+        onPlaying={(e) => {
           setIsBuffering(false);
           setIsPlaying(true);
+          const d =
+            Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+              ? e.currentTarget.duration
+              : currentTrack?.durationSeconds || 0;
+          syncMediaPlaybackPosition(true, e.currentTarget.currentTime || 0, d);
         }}
-        onPause={() => setIsPlaying(false)}
+        onPause={(e) => {
+          setIsPlaying(false);
+          const d =
+            Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+              ? e.currentTarget.duration
+              : currentTrack?.durationSeconds || 0;
+          syncMediaPlaybackPosition(false, e.currentTarget.currentTime || 0, d);
+        }}
         onEnded={skipNext}
         onError={handleStreamError}
       />
-      <audio ref={preloadRef} preload="auto" className="hidden" />
+      <audio ref={preloadRef} preload="auto" playsInline className="hidden" />
 
-      {/* Top Header */}
+      {/* Top Header (safe-area padded so it never overlaps Android status bar / notch) */}
       <header
-        className={`sticky top-0 z-20 border-b ${
+        className={`sticky top-0 z-20 border-b ${phonePreview ? '' : 'pt-safe pl-safe pr-safe'} ${
           isDark
             ? 'bg-[#0d0d12]/95 border-[#20202b] backdrop-blur'
             : 'bg-[#f8fafc]/95 border-slate-200 backdrop-blur'
@@ -897,7 +985,11 @@ export default function NiceStreamApp() {
         className={`flex-1 overflow-y-auto ${
           phonePreview
             ? 'px-3 pt-3 pb-4'
-            : 'max-w-[1280px] w-full mx-auto px-4 sm:px-6 pt-5 pb-32 grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-8 items-start'
+            : `max-w-[1280px] w-full mx-auto px-4 sm:px-6 pt-5 ${
+                currentTrack
+                  ? 'pb-[calc(12rem+env(safe-area-inset-bottom,0px))] md:pb-36'
+                  : 'pb-[calc(5.5rem+env(safe-area-inset-bottom,0px))] md:pb-12'
+              } grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-8 items-start`
         }`}
       >
         <section className="min-w-0">
@@ -1367,11 +1459,13 @@ export default function NiceStreamApp() {
         )}
       </main>
 
-      {/* Docked Mini Player */}
+      {/* Docked Mini Player (floats cleanly above bottom nav + Android gesture bar) */}
       {currentTrack && (
         <div
           className={`${
-            phonePreview ? 'px-2.5 pb-2' : 'fixed bottom-[64px] md:bottom-0 left-0 right-0 z-30'
+            phonePreview
+              ? 'px-2.5 pb-2'
+              : 'fixed bottom-[calc(4rem+env(safe-area-inset-bottom,0px))] md:bottom-0 left-0 right-0 z-30 pl-safe pr-safe md:pb-safe'
           }`}
         >
           <div
@@ -1509,14 +1603,16 @@ export default function NiceStreamApp() {
         </div>
       )}
 
-      {/* Bottom Navigation (Mobile or Phone Preview) */}
+      {/* Bottom Navigation (Mobile or Phone Preview; respects Android gesture/nav bar inset) */}
       <nav
         className={`${
-          phonePreview ? 'flex' : 'flex md:hidden fixed bottom-0 left-0 right-0 z-30'
-        } h-16 border-t items-center justify-around px-2 ${
+          phonePreview
+            ? 'flex h-16'
+            : 'flex md:hidden fixed bottom-0 left-0 right-0 z-30 min-h-16 pt-1 pb-safe-nav pl-safe pr-safe'
+        } border-t items-center justify-around px-2 ${
           isDark
-            ? 'bg-[#0e0e14] border-[#20202b]'
-            : 'bg-white border-slate-200'
+            ? 'bg-[#0e0e14]/98 border-[#20202b] backdrop-blur'
+            : 'bg-white/98 border-slate-200 backdrop-blur'
         }`}
       >
         {(
@@ -1561,7 +1657,7 @@ export default function NiceStreamApp() {
       {notice && (
         <div
           role="status"
-          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 text-xs font-medium rounded-lg bg-[#1c1c26] text-white border border-white/10 shadow-lg max-w-[90vw] text-center"
+          className="fixed top-[calc(4.25rem+env(safe-area-inset-top,0px))] left-1/2 -translate-x-1/2 z-50 px-4 py-2 text-xs font-medium rounded-lg bg-[#1c1c26] text-white border border-white/10 shadow-lg max-w-[90vw] text-center"
         >
           {notice}
         </div>
@@ -1577,7 +1673,7 @@ export default function NiceStreamApp() {
             className="flex-1 bg-black/50 backdrop-blur-[1px]"
           />
           <div
-            className={`w-[320px] max-w-[85vw] h-full overflow-y-auto border-l p-5 flex flex-col gap-6 ${
+            className={`w-[320px] max-w-[85vw] h-full overflow-y-auto border-l px-5 pt-safe-header pb-safe-nav flex flex-col gap-6 ${
               isDark ? 'bg-[#12121a] border-[#262632] text-white' : 'bg-white border-slate-200 text-slate-900'
             }`}
           >

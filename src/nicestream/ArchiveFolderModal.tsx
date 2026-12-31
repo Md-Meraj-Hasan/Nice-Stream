@@ -79,9 +79,15 @@ export default function ArchiveFolderModal({
   }, [tracks, filterQuery]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/65 backdrop-blur-[1px]">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center px-3 sm:px-6 bg-black/65 backdrop-blur-[1px]"
+      style={{
+        paddingTop: 'max(0.75rem, env(safe-area-inset-top, 0px))',
+        paddingBottom: 'max(0.75rem, env(safe-area-inset-bottom, 0px))',
+      }}
+    >
       <div
-        className={`w-full max-w-2xl max-h-[86vh] rounded-2xl border flex flex-col overflow-hidden shadow-2xl ${
+        className={`w-full max-w-2xl max-h-full rounded-2xl border flex flex-col overflow-hidden shadow-2xl ${
           isDark ? 'bg-[#12121a] border-[#292938] text-white' : 'bg-white border-slate-200 text-slate-900'
         }`}
       >
