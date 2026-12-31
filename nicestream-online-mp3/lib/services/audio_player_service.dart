@@ -154,7 +154,7 @@ class NiceStreamAudioHandler extends BaseAudioHandler
         initialIndex: safeIndex,
         initialPosition: Duration.zero,
       );
-      await _applySpotifyStylePreset();
+      await _applyVoiceClarityPreset();
       final target = _queueTracks[safeIndex];
       mediaItem.add(_toMediaItem(target));
       _currentTrackController.add(target);
