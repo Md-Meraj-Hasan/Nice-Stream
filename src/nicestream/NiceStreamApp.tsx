@@ -29,6 +29,7 @@ import {
 import { searchArchiveTracksDeep } from './archiveClient';
 import { searchAudiusTracksDeep } from './audiusClient';
 import ArchiveFolderModal from './ArchiveFolderModal';
+import { fetchRelatedTracks } from './relatedRadio';
 import {
   cacheTrackOffline,
   deleteCachedTrack,
@@ -145,6 +146,8 @@ export default function NiceStreamApp() {
   const [currentIndex, setCurrentIndex] = useState<number>(-1);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [isLoadingRelated, setIsLoadingRelated] = useState(false);
+  const [radioMode, setRadioMode] = useState<'default' | 'evergreen' | 'related'>('default');
   const [positionSec, setPositionSec] = useState(0);
   const [durationSec, setDurationSec] = useState(0);
   const [bufferedSec, setBufferedSec] = useState(0);
@@ -190,6 +193,10 @@ export default function NiceStreamApp() {
   const audiusCursorRef = useRef({ offset: 0, hasMore: false });
   const archiveCursorRef = useRef({ page: 1, hasMore: false });
   const evergreenRadioRef = useRef(false);
+  const relatedRadioRef = useRef(false);
+  const relatedAbortRef = useRef<AbortController | null>(null);
+  const relatedReqIdRef = useRef(0);
+  const lastSearchSeedRef = useRef('');
 
   const loadCatalog = useCallback(async (append = false) => {
     if (append && isLoadingMore) return;
@@ -443,11 +450,68 @@ export default function NiceStreamApp() {
     [downloadIds, recordPlayed]
   );
 
+  const loadRelatedIntoQueue = useCallback(
+    async (seed: Track, baseQueue: Track[], searchedQuery: string, autoPlayNext = false) => {
+      relatedAbortRef.current?.abort();
+      const controller = new AbortController();
+      relatedAbortRef.current = controller;
+      const myId = ++relatedReqIdRef.current;
+      setIsLoadingRelated(true);
+      try {
+        const related = await fetchRelatedTracks(
+          seed,
+          baseQueue,
+          searchedQuery,
+          controller.signal
+        );
+        if (myId !== relatedReqIdRef.current || controller.signal.aborted) return;
+        if (related.length > 0) {
+          setQueue((prev) => {
+            const seenIds = new Set(prev.map((t) => t.id));
+            const seenUrls = new Set(prev.map((t) => t.streamUrl));
+            const fresh = related.filter(
+              (t) => !seenIds.has(t.id) && !seenUrls.has(t.streamUrl)
+            );
+            const updated = fresh.length > 0 ? [...prev, ...fresh] : prev;
+            if (preloadRef.current && fresh.length > 0 && prev.length === 1) {
+              preloadRef.current.src = fresh[0].streamUrl;
+              preloadRef.current.load();
+            }
+            if (autoPlayNext && fresh.length > 0) {
+              const nextIdx = prev.length;
+              window.setTimeout(() => {
+                setCurrentIndex(nextIdx);
+                void loadAndPlayAt(updated, nextIdx);
+              }, 0);
+            }
+            return updated;
+          });
+        }
+      } catch {
+        // Ignore aborted or failed related fetch silently.
+      } finally {
+        if (myId === relatedReqIdRef.current && !controller.signal.aborted) {
+          setIsLoadingRelated(false);
+        }
+      }
+    },
+    [loadAndPlayAt]
+  );
+
   const playTrack = useCallback(
-    (track: Track, contextList: Track[], enableEvergreenRadio = false) => {
-      evergreenRadioRef.current =
-        enableEvergreenRadio ||
-        (activeTab === 'home' && selectedTag === 'Evergreen' && !debouncedQuery);
+    (
+      track: Track,
+      contextList: Track[],
+      mode?: 'default' | 'evergreen' | 'related'
+    ) => {
+      const resolvedMode: 'default' | 'evergreen' | 'related' =
+        mode ??
+        (activeTab === 'home' && debouncedQuery.length > 0
+          ? 'related'
+          : activeTab === 'home' && selectedTag === 'Evergreen' && !debouncedQuery
+            ? 'evergreen'
+            : 'default');
+
       if (currentTrack?.id === track.id && audioRef.current) {
         if (isPlaying) {
           audioRef.current.pause();
@@ -458,7 +522,24 @@ export default function NiceStreamApp() {
         }
         return;
       }
+
+      relatedAbortRef.current?.abort();
+      evergreenRadioRef.current = resolvedMode === 'evergreen';
+      relatedRadioRef.current = resolvedMode === 'related';
+      setRadioMode(resolvedMode);
       usedFallbackRef.current.delete(track.id);
+
+      if (resolvedMode === 'related') {
+        lastSearchSeedRef.current = debouncedQuery;
+        const singleQueue = [track];
+        setQueue(singleQueue);
+        setCurrentIndex(0);
+        void loadAndPlayAt(singleQueue, 0);
+        void loadRelatedIntoQueue(track, singleQueue, debouncedQuery, false);
+        showNotice(`Playing "${track.title}" · Loading related songs next...`);
+        return;
+      }
+
       const nextQueue = contextList.length > 0 ? contextList : [track];
       let idx = nextQueue.findIndex((t) => t.id === track.id);
       let finalQueue = nextQueue;
@@ -470,7 +551,16 @@ export default function NiceStreamApp() {
       setCurrentIndex(idx);
       void loadAndPlayAt(finalQueue, idx);
     },
-    [currentTrack, isPlaying, loadAndPlayAt, activeTab, selectedTag, debouncedQuery]
+    [
+      currentTrack,
+      isPlaying,
+      loadAndPlayAt,
+      loadRelatedIntoQueue,
+      activeTab,
+      selectedTag,
+      debouncedQuery,
+      showNotice,
+    ]
   );
 
   const skipNext = useCallback(() => {
@@ -483,6 +573,19 @@ export default function NiceStreamApp() {
     ) {
       void loadCatalog(true);
     }
+    if (
+      relatedRadioRef.current &&
+      !isLoadingRelated &&
+      currentTrack &&
+      queue.length - currentIndex <= 2
+    ) {
+      void loadRelatedIntoQueue(
+        currentTrack,
+        queue,
+        lastSearchSeedRef.current,
+        currentIndex + 1 >= queue.length
+      );
+    }
     if (currentIndex + 1 < queue.length) {
       const nextIdx = currentIndex + 1;
       setCurrentIndex(nextIdx);
@@ -491,7 +594,17 @@ export default function NiceStreamApp() {
       setCurrentIndex(0);
       void loadAndPlayAt(queue, 0);
     }
-  }, [queue, currentIndex, loadAndPlayAt, hasMoreResults, isLoadingMore, loadCatalog]);
+  }, [
+    queue,
+    currentIndex,
+    currentTrack,
+    loadAndPlayAt,
+    loadRelatedIntoQueue,
+    hasMoreResults,
+    isLoadingMore,
+    isLoadingRelated,
+    loadCatalog,
+  ]);
 
   const skipPrev = useCallback(() => {
     if (queue.length === 0) return;
@@ -872,7 +985,7 @@ export default function NiceStreamApp() {
                     type="button"
                     onClick={() => {
                       evergreenRadioRef.current = true;
-                      playTrack(activeList[0], activeList, true);
+                      playTrack(activeList[0], activeList, 'evergreen');
                       showNotice('Playing nonstop Evergreen Bollywood hits.');
                     }}
                     className="h-8 px-3 rounded-lg bg-[#ff4d5a] hover:bg-[#e53e4b] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
@@ -1213,8 +1326,18 @@ export default function NiceStreamApp() {
               >
                 <div className="flex items-center justify-between mb-2">
                   <h3 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Up Next ({queue.length})
+                    {radioMode === 'related'
+                      ? `Up Next · Related (${queue.length})`
+                      : radioMode === 'evergreen'
+                        ? `Up Next · Evergreen (${queue.length})`
+                        : `Up Next (${queue.length})`}
                   </h3>
+                  {isLoadingRelated && (
+                    <span className="text-[11px] text-[#ff4d5a] flex items-center gap-1">
+                      <RefreshCw className="h-3 w-3 animate-spin" />
+                      Finding...
+                    </span>
+                  )}
                 </div>
                 <div className="space-y-1">
                   {queue.slice(0, 12).map((item, idx) => (
@@ -1509,7 +1632,7 @@ export default function NiceStreamApp() {
                         type="button"
                         onClick={() => {
                           if (pl.tracks.length > 0) {
-                            playTrack(pl.tracks[0], pl.tracks);
+                            playTrack(pl.tracks[0], pl.tracks, 'default');
                             setDrawerOpen(false);
                           }
                         }}
@@ -1566,7 +1689,7 @@ export default function NiceStreamApp() {
                       key={t.id}
                       type="button"
                       onClick={() => {
-                        playTrack(t, history);
+                        playTrack(t, history, 'default');
                         setDrawerOpen(false);
                       }}
                       className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-left hover:bg-black/5 dark:hover:bg-white/5 cursor-pointer"
@@ -1583,8 +1706,18 @@ export default function NiceStreamApp() {
               )}
             </div>
 
-            <div className="mt-auto pt-4 border-t border-slate-200 dark:border-[#262632] text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Ad-free open audio powered by Audius &amp; Internet Archive. No Google scraping or trackers.
+            <div className="mt-auto pt-4 border-t border-slate-200 dark:border-[#262632] space-y-3">
+              <a
+                href="/NiceStream-Updated.zip"
+                download="NiceStream-Updated.zip"
+                className="w-full h-9 px-3 rounded-lg bg-[#ff4d5a] hover:bg-[#e53e4b] text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Download Source ZIP</span>
+              </a>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Ad-free open audio powered by Audius &amp; Internet Archive. No Google scraping or trackers.
+              </p>
             </div>
           </div>
         </div>
@@ -1643,7 +1776,7 @@ export default function NiceStreamApp() {
           isDark={isDark}
           currentTrackId={currentTrack?.id}
           isPlaying={isPlaying}
-          onPlayTrack={(track, folderQueue) => playTrack(track, folderQueue)}
+          onPlayTrack={(track, folderQueue) => playTrack(track, folderQueue, 'default')}
           onClose={() => setOpenFolderId(null)}
         />
       )}
