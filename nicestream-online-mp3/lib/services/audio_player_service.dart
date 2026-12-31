@@ -184,7 +184,7 @@ class NiceStreamAudioHandler extends BaseAudioHandler
                             : hz < 10000
                                 ? 0.8
                                 : 0.0;
-        await band.setGain(gain.clamp(parameters.minDecibels, parameters.maxDecibels));
+        await band.setGain(gain.clamp(parameters.minDecibels, parameters.maxDecibels).toDouble());
       }
     } catch (_) {
       // Keep audio playback working on devices without an available EQ.
