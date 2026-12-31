@@ -61,6 +61,81 @@ jobs:
             fi
           done
 
+      - name: Configure Android background audio and lock-screen media controls
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.is_file():
+              raise SystemExit("AndroidManifest.xml missing after Flutter scaffold")
+
+          android_ns = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", android_ns)
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          attr = lambda name: "{" + android_ns + "}" + name
+
+          required_permissions = (
+              "android.permission.INTERNET",
+              "android.permission.WAKE_LOCK",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+              "android.permission.POST_NOTIFICATIONS",
+          )
+          existing_permissions = {
+              item.get(attr("name")) for item in root.findall("uses-permission")
+          }
+          for permission in required_permissions:
+              if permission not in existing_permissions:
+                  ET.SubElement(root, "uses-permission", {attr("name"): permission})
+
+          app = root.find("application")
+          if app is None:
+              raise SystemExit("Android application element missing")
+
+          service_name = "com.ryanheise.audioservice.AudioService"
+          service = next(
+              (item for item in app.findall("service") if item.get(attr("name")) == service_name),
+              None,
+          )
+          if service is None:
+              service = ET.SubElement(app, "service", {attr("name"): service_name})
+          service.set(attr("exported"), "true")
+          service.set(attr("foregroundServiceType"), "mediaPlayback")
+          service.set(attr("stopWithTask"), "false")
+          has_browser_action = any(
+              action.get(attr("name")) == "android.media.browse.MediaBrowserService"
+              for intent in service.findall("intent-filter")
+              for action in intent.findall("action")
+          )
+          if not has_browser_action:
+              intent = ET.SubElement(service, "intent-filter")
+              ET.SubElement(intent, "action", {attr("name"): "android.media.browse.MediaBrowserService"})
+
+          receiver_name = "com.ryanheise.audioservice.MediaButtonReceiver"
+          receiver = next(
+              (item for item in app.findall("receiver") if item.get(attr("name")) == receiver_name),
+              None,
+          )
+          if receiver is None:
+              receiver = ET.SubElement(app, "receiver", {attr("name"): receiver_name})
+          receiver.set(attr("exported"), "true")
+          has_media_button = any(
+              action.get(attr("name")) == "android.intent.action.MEDIA_BUTTON"
+              for intent in receiver.findall("intent-filter")
+              for action in intent.findall("action")
+          )
+          if not has_media_button:
+              intent = ET.SubElement(receiver, "intent-filter")
+              ET.SubElement(intent, "action", {attr("name"): "android.intent.action.MEDIA_BUTTON"})
+
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          print("Configured audio_service foreground media service, media-button receiver and Android permissions.")
+          PY
+
       - name: Install dependencies
         run: flutter pub get
 
