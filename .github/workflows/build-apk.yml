@@ -1,4 +1,4 @@
-name: Build Nice App Factory & Android APK
+name: Build Nice Stream & Android APK
 
 on:
   push:
@@ -35,7 +35,7 @@ jobs:
       - name: Upload Web Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Nice-App-Factory-Dist
+          name: Nice-Stream
           path: dist/
           retention-days: 30
 
@@ -250,14 +250,14 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Nice-App-Factory-Debug-APK
-          path: build-diagnostics/Nice-App-Factory.apk
+          name: Nice-Stream-Debug-APK
+          path: build-diagnostics/Nice-Stream.apk
           retention-days: 30
 
       - name: Upload Build Logs & Verification Diagnostics (Always)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Nice-App-Factory-Build-Diagnostics
+          name: Nice-Stream-Build-Diagnostics
           path: build-diagnostics/
           retention-days: 30
