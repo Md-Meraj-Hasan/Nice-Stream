@@ -14,7 +14,9 @@ Future<void> main() async {
       androidNotificationChannelId: 'com.nicestream.audio.playback',
       androidNotificationChannelName: 'NiceStream Playback',
       androidNotificationOngoing: true,
-      androidStopForegroundOnPause: true,
+      // Keep the media service in foreground across screen-off/app background transitions.
+      // This also preserves the Android lock-screen media notification while paused.
+      androidStopForegroundOnPause: false,
     ),
   );
 
