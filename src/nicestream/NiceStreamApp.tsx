@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Download,
   Flame,
+  FolderOpen,
   Heart,
   History,
   Home,
@@ -26,8 +27,9 @@ import {
   Monitor,
   Check,
 } from 'lucide-react';
-import { searchArchiveTracks } from './archiveClient';
-import { searchAudiusTracks } from './audiusClient';
+import { searchArchiveTracksDeep } from './archiveClient';
+import { searchAudiusTracksDeep } from './audiusClient';
+import ArchiveFolderModal from './ArchiveFolderModal';
 import YouTubePanel from './YouTubePanel';
 import { YouTubeTrackItem } from './youtubeClient';
 import {
@@ -119,6 +121,9 @@ export default function NiceStreamApp() {
 
   const [tracks, setTracks] = useState<Track[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [scanProgress, setScanProgress] = useState<string | null>(null);
+  const [hasMoreResults, setHasMoreResults] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [favorites, setFavorites] = useState<Track[]>(loadFavorites);
@@ -130,6 +135,7 @@ export default function NiceStreamApp() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
+  const [openFolderId, setOpenFolderId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [activeYouTubeVideo, setActiveYouTubeVideo] = useState<YouTubeTrackItem | null>(null);
 
@@ -185,22 +191,46 @@ export default function NiceStreamApp() {
 
   const requestIdRef = useRef(0);
   const searchAbortRef = useRef<AbortController | null>(null);
+  const audiusCursorRef = useRef({ offset: 0, hasMore: false });
+  const archiveCursorRef = useRef({ page: 1, hasMore: false });
 
-  const loadCatalog = useCallback(async () => {
+  const loadCatalog = useCallback(async (append = false) => {
+    if (append && isLoadingMore) return;
     searchAbortRef.current?.abort();
     const controller = new AbortController();
     searchAbortRef.current = controller;
     const myReqId = ++requestIdRef.current;
 
-    setIsLoading(true);
+    if (append) {
+      setIsLoadingMore(true);
+      setScanProgress('Scanning next pages...');
+    } else {
+      audiusCursorRef.current = { offset: 0, hasMore: false };
+      archiveCursorRef.current = { page: 1, hasMore: false };
+      setIsLoading(true);
+      setHasMoreResults(false);
+      setScanProgress(debouncedQuery ? `Deep searching "${debouncedQuery}"...` : null);
+    }
     setLoadError(null);
-    const wantAudius =
+
+    const allowAudius =
       (sourceFilter === 'all' || sourceFilter === 'audius') &&
       selectedTag !== 'Archive';
-    const wantArchive =
+    const allowArchive =
       sourceFilter === 'all' ||
       sourceFilter === 'archive' ||
       selectedTag === 'Archive';
+
+    const wantAudius = allowAudius && (!append || audiusCursorRef.current.hasMore);
+    const wantArchive = allowArchive && (!append || archiveCursorRef.current.hasMore);
+
+    if (!wantAudius && !wantArchive) {
+      setIsLoading(false);
+      setIsLoadingMore(false);
+      setScanProgress(null);
+      setHasMoreResults(false);
+      return;
+    }
 
     const effectiveTag =
       selectedTag === 'All' ||
@@ -210,56 +240,146 @@ export default function NiceStreamApp() {
         : selectedTag;
 
     const effectiveQuery = debouncedQuery || effectiveTag || '';
-    const tasks: Array<Promise<Track[]>> = [];
-    if (wantAudius) {
-      tasks.push(searchAudiusTracks(debouncedQuery, effectiveTag, 24, controller.signal));
-    }
-    if (wantArchive) {
-      tasks.push(searchArchiveTracks(debouncedQuery, effectiveTag, 18, controller.signal));
-    }
+    const onProgress = (msg: string) => {
+      if (myReqId === requestIdRef.current && !controller.signal.aborted) {
+        setScanProgress(msg);
+      }
+    };
 
-    const settled = await Promise.allSettled(tasks);
+    const mergeIntoTracks = (freshRaw: Track[], replaceBase: boolean) => {
+      if (myReqId !== requestIdRef.current || controller.signal.aborted) return;
+      const filteredFresh = freshRaw.filter((t) => {
+        if (t.isMp3 === false || t.quality === 'flac') return false;
+        if (selectedTag === '320k') return t.quality === 'kbps320' || t.bitrateKbps >= 256;
+        if (selectedTag === 'Archive') return t.source === 'archive';
+        return isRelevantMusicTrack(t, effectiveQuery);
+      });
+      if (filteredFresh.length === 0 && !replaceBase) return;
+      setTracks((prev) => {
+        const baseList = replaceBase ? [] : prev;
+        const seenIds = new Set<string>();
+        const seenUrls = new Set<string>();
+        const merged: Track[] = [];
+        for (const t of [...baseList, ...filteredFresh]) {
+          if (seenIds.has(t.id) || seenUrls.has(t.streamUrl)) continue;
+          seenIds.add(t.id);
+          seenUrls.add(t.streamUrl);
+          merged.push(t);
+        }
+        return rankTracksForSearch(merged, effectiveQuery);
+      });
+      if (filteredFresh.length > 0 && !append) {
+        setIsLoading(false);
+      }
+    };
+
+    let streamedAny = false;
+    const onPartialTracks = (batch: Track[]) => {
+      if (myReqId !== requestIdRef.current || controller.signal.aborted) return;
+      const firstReplace = !append && !streamedAny;
+      if (firstReplace) streamedAny = true;
+      mergeIntoTracks(batch, firstReplace);
+    };
+
+    const audiusTask = wantAudius
+      ? searchAudiusTracksDeep(debouncedQuery, effectiveTag, {
+          startOffset: append ? audiusCursorRef.current.offset : 0,
+          maxAutoPages: append ? 2 : debouncedQuery ? 4 : 1,
+          targetMinMatches: append ? 10 : 8,
+          limit: 25,
+          signal: controller.signal,
+          onProgress,
+          onPartialTracks,
+        })
+      : null;
+
+    const archiveTask = wantArchive
+      ? searchArchiveTracksDeep(debouncedQuery, effectiveTag, {
+          startPage: append ? archiveCursorRef.current.page : 1,
+          maxAutoPages: append ? 3 : debouncedQuery ? 6 : 2,
+          targetMinMatches: append ? 12 : debouncedQuery ? 12 : 8,
+          rowsPerPage: 18,
+          signal: controller.signal,
+          onProgress,
+          onPartialTracks,
+        })
+      : null;
+
+    const [audiusRes, archiveRes] = await Promise.allSettled([
+      audiusTask ?? Promise.resolve(null),
+      archiveTask ?? Promise.resolve(null),
+    ]);
+
     if (myReqId !== requestIdRef.current || controller.signal.aborted) {
       return;
     }
 
-    const merged: Track[] = [];
-    const seen = new Set<string>();
+    const incoming: Track[] = [];
     const errors: string[] = [];
 
-    for (const r of settled) {
-      if (r.status === 'fulfilled') {
-        for (const t of r.value) {
-          if (!seen.has(t.id)) {
-            seen.add(t.id);
-            merged.push(t);
-          }
-        }
-      } else if (!(r.reason instanceof DOMException && r.reason.name === 'AbortError')) {
-        errors.push(r.reason instanceof Error ? r.reason.message : 'Network error');
-      }
+    if (audiusRes.status === 'fulfilled' && audiusRes.value) {
+      audiusCursorRef.current = {
+        offset: audiusRes.value.nextOffset,
+        hasMore: audiusRes.value.hasMore,
+      };
+      incoming.push(...audiusRes.value.tracks);
+    } else if (
+      audiusRes.status === 'rejected' &&
+      !(audiusRes.reason instanceof DOMException && audiusRes.reason.name === 'AbortError')
+    ) {
+      audiusCursorRef.current.hasMore = false;
+      errors.push(audiusRes.reason instanceof Error ? audiusRes.reason.message : 'Audius error');
     }
 
-    const filtered = merged.filter((t) => {
+    if (archiveRes.status === 'fulfilled' && archiveRes.value) {
+      archiveCursorRef.current = {
+        page: archiveRes.value.nextPage,
+        hasMore: archiveRes.value.hasMore,
+      };
+      incoming.push(...archiveRes.value.tracks);
+    } else if (
+      archiveRes.status === 'rejected' &&
+      !(archiveRes.reason instanceof DOMException && archiveRes.reason.name === 'AbortError')
+    ) {
+      archiveCursorRef.current.hasMore = false;
+      errors.push(archiveRes.reason instanceof Error ? archiveRes.reason.message : 'Archive error');
+    }
+
+    const filteredIncoming = incoming.filter((t) => {
       if (t.isMp3 === false || t.quality === 'flac') return false;
       if (selectedTag === '320k') return t.quality === 'kbps320' || t.bitrateKbps >= 256;
       if (selectedTag === 'Archive') return t.source === 'archive';
       return isRelevantMusicTrack(t, effectiveQuery);
     });
 
-    setTracks(rankTracksForSearch(filtered, effectiveQuery));
-    if (filtered.length === 0 && errors.length > 0) {
+    mergeIntoTracks(incoming, !append && !streamedAny);
+
+    const moreLeft =
+      (allowAudius && audiusCursorRef.current.hasMore) ||
+      (allowArchive && archiveCursorRef.current.hasMore);
+    setHasMoreResults(moreLeft);
+
+    if (!append && filteredIncoming.length === 0 && errors.length > 0) {
       setLoadError(`Could not reach open MP3 APIs (${errors.join(' · ')}).`);
+    } else if (append && filteredIncoming.length === 0) {
+      showNotice(
+        moreLeft
+          ? 'No new matching songs on those pages — tap again to scan deeper.'
+          : 'Reached the end of matching pages.'
+      );
     }
+
+    setScanProgress(null);
     setIsLoading(false);
-  }, [debouncedQuery, selectedTag, sourceFilter]);
+    setIsLoadingMore(false);
+  }, [debouncedQuery, selectedTag, sourceFilter, isLoadingMore, showNotice]);
 
   useEffect(() => {
-    void loadCatalog();
+    void loadCatalog(false);
     return () => {
       searchAbortRef.current?.abort();
     };
-  }, [loadCatalog]);
+  }, [debouncedQuery, selectedTag, sourceFilter]);
 
   const recordPlayed = useCallback((track: Track) => {
     setHistory((prev) => {
@@ -582,22 +702,24 @@ export default function NiceStreamApp() {
             <Music className="h-3.5 w-3.5 text-[#ff4d5a] -mt-2" aria-hidden="true" />
           </button>
 
-          <div className="ml-1">
-            <select
-              value={sourceFilter}
-              onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
-              aria-label="Filter audio source"
-              className={`h-8 px-2.5 text-xs font-medium rounded-lg border outline-none cursor-pointer ${
-                isDark
-                  ? 'bg-[#171720] border-[#2c2c38] text-slate-200'
-                  : 'bg-white border-slate-300 text-slate-800'
-              }`}
-            >
-              <option value="all">All Sources</option>
-              <option value="audius">Audius</option>
-              <option value="archive">Internet Archive</option>
-            </select>
-          </div>
+          {activeTab !== 'youtube' && (
+            <div className="ml-1">
+              <select
+                value={sourceFilter}
+                onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
+                aria-label="Filter audio source"
+                className={`h-8 px-2.5 text-xs font-medium rounded-lg border outline-none cursor-pointer ${
+                  isDark
+                    ? 'bg-[#171720] border-[#2c2c38] text-slate-200'
+                    : 'bg-white border-slate-300 text-slate-800'
+                }`}
+              >
+                <option value="all">All Sources</option>
+                <option value="audius">Audius</option>
+                <option value="archive">Internet Archive</option>
+              </select>
+            </div>
+          )}
 
           <div className="flex-1" />
 
@@ -745,7 +867,7 @@ export default function NiceStreamApp() {
             {activeTab === 'home' && (
               <button
                 type="button"
-                onClick={() => void loadCatalog()}
+                onClick={() => void loadCatalog(false)}
                 aria-label="Refresh tracks"
                 className="h-8 px-2.5 rounded-lg flex items-center gap-1.5 text-xs font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white cursor-pointer"
               >
@@ -754,6 +876,20 @@ export default function NiceStreamApp() {
               </button>
             )}
           </div>
+
+          {/* Live multi-thread deep-scan progress */}
+          {activeTab === 'home' && scanProgress && (
+            <div
+              className={`mb-3 px-3 py-2 rounded-lg border text-xs flex items-center gap-2 ${
+                isDark
+                  ? 'bg-[#16161f] border-[#292935] text-slate-300'
+                  : 'bg-white border-slate-200 text-slate-600'
+              }`}
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-[#ff4d5a] animate-spin shrink-0" />
+              <span className="truncate">{scanProgress}</span>
+            </div>
+          )}
 
           {/* Track List */}
           {activeTab === 'home' && isLoading ? (
@@ -782,7 +918,7 @@ export default function NiceStreamApp() {
               <p className="text-sm text-slate-500 dark:text-slate-400">{loadError}</p>
               <button
                 type="button"
-                onClick={() => void loadCatalog()}
+                onClick={() => void loadCatalog(false)}
                 className="mt-4 px-4 py-2 text-sm font-semibold rounded-lg bg-[#ff4d5a] text-white cursor-pointer"
               >
                 Retry Search
@@ -796,11 +932,22 @@ export default function NiceStreamApp() {
             >
               <p className="text-sm text-slate-500 dark:text-slate-400">
                 {activeTab === 'home'
-                  ? 'No open tracks matched that filter. Try searching "ghazal", "sufi", or "qawwali".'
+                  ? 'No open tracks matched those pages. Try scanning deeper or searching "ghazal", "sufi", or "qawwali".'
                   : activeTab === 'favorites'
                     ? 'No favorite tracks yet. Tap the heart icon on any track to save it here.'
                     : 'No cached offline tracks yet. Tap the download icon on a track to save it locally.'}
               </p>
+              {activeTab === 'home' && hasMoreResults && (
+                <button
+                  type="button"
+                  disabled={isLoadingMore}
+                  onClick={() => void loadCatalog(true)}
+                  className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg bg-[#ff4d5a] text-white disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isLoadingMore ? 'animate-spin' : ''}`} />
+                  {isLoadingMore ? 'Scanning next pages...' : 'Scan Next Pages'}
+                </button>
+              )}
             </div>
           ) : (
             <div className={`divide-y ${isDark ? 'divide-[#1f1f2a]' : 'divide-slate-200'}`}>
@@ -900,6 +1047,29 @@ export default function NiceStreamApp() {
                       </>
                     )}
 
+                    {track.source === 'archive' && track.archiveIdentifier && (
+                      <button
+                        type="button"
+                        onClick={() => setOpenFolderId(track.archiveIdentifier!)}
+                        aria-label={`Browse all songs in folder`}
+                        title={
+                          track.archiveFileCount && track.archiveFileCount > 1
+                            ? `Open full folder (${track.archiveFileCount} MP3s)`
+                            : 'Open Archive folder'
+                        }
+                        className={`h-8 px-2 rounded-lg border flex items-center gap-1 text-[10px] sm:text-[11px] font-semibold shrink-0 transition-colors cursor-pointer ${
+                          isDark
+                            ? 'border-[#2c2c38] text-slate-300 hover:border-[#ff4d5a] hover:text-[#ff4d5a]'
+                            : 'border-slate-300 text-slate-600 hover:border-[#ff4d5a] hover:text-[#ff4d5a]'
+                        }`}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {track.archiveFileCount && track.archiveFileCount > 1 && (
+                          <span className="font-mono tabular-nums">{track.archiveFileCount}</span>
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
                       onClick={() => playTrack(track, activeList)}
@@ -921,6 +1091,24 @@ export default function NiceStreamApp() {
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {activeTab === 'home' && !isLoading && activeList.length > 0 && hasMoreResults && (
+            <div className="mt-5 flex justify-center">
+              <button
+                type="button"
+                disabled={isLoadingMore}
+                onClick={() => void loadCatalog(true)}
+                className={`px-5 py-2.5 rounded-xl border text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition-colors disabled:opacity-60 cursor-pointer ${
+                  isDark
+                    ? 'bg-[#171720] border-[#2c2c38] text-slate-100 hover:border-[#ff4d5a] hover:text-[#ff4d5a]'
+                    : 'bg-white border-slate-300 text-slate-800 hover:border-[#ff4d5a] hover:text-[#ff4d5a]'
+                }`}
+              >
+                <RefreshCw className={`h-4 w-4 ${isLoadingMore ? 'animate-spin' : ''}`} />
+                {isLoadingMore ? 'Scanning next pages...' : 'Scan Next Pages (Load More)'}
+              </button>
             </div>
           )}
         </section>
@@ -1432,6 +1620,17 @@ export default function NiceStreamApp() {
             )}
           </div>
         </div>
+      )}
+      {/* Archive Full Folder Browser Modal */}
+      {openFolderId && (
+        <ArchiveFolderModal
+          identifier={openFolderId}
+          isDark={isDark}
+          currentTrackId={currentTrack?.id}
+          isPlaying={isPlaying}
+          onPlayTrack={(track, folderQueue) => playTrack(track, folderQueue)}
+          onClose={() => setOpenFolderId(null)}
+        />
       )}
     </div>
   );

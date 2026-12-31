@@ -1,36 +1,15 @@
 import {
-  AudioQuality,
-  cleanTrackTitle,
-  compactAlphaNum,
-  foldRomanHindi,
-  isRelevantMusicTrack,
-  matchesFuzzyTerm,
-  normalizeSearchQuery,
-  rankTracksForSearch,
-  Track,
-} from './types';
-
-const ARCHIVE_BASE = 'https://archive.org';
-
-interface ArchiveDoc {
-  identifier: string;
-  title: string;
-  creator: string;
-  licenseUrl?: string;
-  subjects: string[];
-  downloads: number;
-}
-
-interface ArchiveCandidate {
-  name: string;
-  title: string;
-  url: string;
-  quality: AudioQuality;
-  bitrateKbps: number;
-  formatLabel: string;
-  durationSeconds: number;
-  isMp3: boolean;
-}
+  ARCHIVE_BASE,
+  ArchiveDocMeta,
+  readArchiveString,
+} from './archiveMatcher';
+import {
+  filterAndRankInWorker,
+  getSearchThreadCount,
+  matchArchiveFolderInWorker,
+  parseFullFolderInWorker,
+} from './searchWorkerPool';
+import { normalizeSearchQuery, Track } from './types';
 
 async function fetchWithTimeout(
   url: string,
@@ -79,8 +58,7 @@ function buildQuery(query: string, tag?: string): string {
     return parts.join(' AND ');
   }
 
-  // When the user types a specific song title or artist name, search full Archive metadata
-  // (title, creator, description, tracklist) so songs inside albums are found too!
+  // Broad metadata search (title, creator, description, tracklist) so individual songs inside albums match.
   if (cleanQ) {
     const words = cleanQ.split(/\s+/).filter((w) => w.length >= 2);
     if (words.length > 1) {
@@ -108,85 +86,82 @@ function buildQuery(query: string, tag?: string): string {
   return parts.join(' AND ');
 }
 
-function parseDuration(raw: unknown): number {
-  if (raw === null || raw === undefined) return 0;
-  const text = String(raw).trim();
-  if (!text) return 0;
-  const numeric = Number(text);
-  if (Number.isFinite(numeric) && numeric >= 0) return Math.round(numeric);
-  const parts = text.split(':').map((x) => Number.parseInt(x.trim(), 10) || 0);
-  if (parts.length === 2) return parts[0] * 60 + parts[1];
-  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
-  return 0;
+export interface ArchiveSearchResult {
+  tracks: Track[];
+  nextPage: number;
+  hasMore: boolean;
+  pagesScanned: number;
 }
 
-function parseBitrate(rawBitrate: unknown, format: string, name: string): number {
-  const direct = Number.parseInt(String(rawBitrate || ''), 10);
-  if (Number.isFinite(direct) && direct > 0) return Math.min(direct, 320);
-  const txt = `${format} ${name}`.toLowerCase();
-  if (txt.includes('320')) return 320;
-  if (txt.includes('256')) return 256;
-  if (txt.includes('192') || txt.includes('vbr')) return 192;
-  if (txt.includes('128')) return 128;
-  if (txt.includes('64')) return 64;
-  return 128;
+export interface ArchiveSearchOptions {
+  startPage?: number;
+  maxAutoPages?: number;
+  targetMinMatches?: number;
+  rowsPerPage?: number;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+  onPartialTracks?: (tracks: Track[]) => void;
 }
 
-function resolveMp3Quality(bitrate: number): AudioQuality {
-  if (bitrate >= 256) return 'kbps320';
-  return 'kbps128';
-}
-
-function readString(value: unknown): string {
-  if (Array.isArray(value)) {
-    return value
-      .map((x) => String(x || '').trim())
-      .filter(Boolean)
-      .join(', ');
+async function fetchArchiveSearchPage(
+  q: string,
+  page: number,
+  rowsPerPage: number,
+  signal?: AbortSignal
+): Promise<{ docs: ArchiveDocMeta[]; rawCount: number; numFound: number }> {
+  const params = new URLSearchParams();
+  params.set('q', q);
+  for (const field of ['identifier', 'title', 'creator', 'subject', 'licenseurl', 'downloads']) {
+    params.append('fl[]', field);
   }
-  return String(value || '').trim();
-}
+  params.append('sort[]', 'downloads desc');
+  params.set('rows', String(rowsPerPage));
+  params.set('page', String(page));
+  params.set('output', 'json');
 
-function cleanFileLabel(filename: string): string {
-  const base = filename.split('/').pop() || filename;
-  return cleanTrackTitle(
-    base
-      .replace(/\.mp3$/i, '')
-      .replace(/^\d{1,4}[\s._-]+/, '')
-      .replace(/-/g, ' ')
-      .replace(/\s*\([^)]*songspk[^)]*\)/gi, '')
-      .replace(/\s*\([^)]*pagalworld[^)]*\)/gi, '')
+  const res = await fetchWithTimeout(
+    `${ARCHIVE_BASE}/advancedsearch.php?${params.toString()}`,
+    10000,
+    signal
   );
-}
-
-function candidateMatchScore(cand: ArchiveCandidate, query: string): number {
-  const cleanQ = normalizeSearchQuery(query);
-  if (!cleanQ) return 0;
-  const hay = `${cand.title} ${cleanFileLabel(cand.name)}`.toLowerCase();
-  const compactQ = compactAlphaNum(cleanQ);
-  const compactHay = compactAlphaNum(hay);
-  let score = 0;
-
-  if (hay.includes(cleanQ)) score += 120;
-  if (compactQ.length >= 5 && compactHay.includes(compactQ)) score += 100;
-
-  const words = cleanQ.split(/\s+/).filter((w) => w.length >= 2);
-  const hayWords = hay.split(/[^a-z0-9]+/).filter((w) => w.length >= 2);
-  for (const w of words) {
-    if (hayWords.includes(w)) score += 30;
-    else if (matchesFuzzyTerm(hay, w)) score += 24;
-    else if (w.length >= 3 && hayWords.some((hw) => foldRomanHindi(hw) === foldRomanHindi(w))) {
-      score += 20;
-    }
+  if (!res.ok) {
+    throw new Error(`Internet Archive HTTP ${res.status}`);
   }
-  return score;
+
+  const json = (await res.json()) as {
+    response?: { docs?: Array<Record<string, unknown>>; numFound?: number };
+  };
+  const rawDocs = Array.isArray(json.response?.docs) ? json.response!.docs! : [];
+  const numFound = Number(json.response?.numFound) || 0;
+
+  const docs: ArchiveDocMeta[] = rawDocs
+    .map((d): ArchiveDocMeta | null => {
+      const identifier = String(d.identifier || '').trim();
+      if (!identifier) return null;
+      const subjRaw = d.subject;
+      const subjects = Array.isArray(subjRaw)
+        ? subjRaw.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+        : typeof subjRaw === 'string' && subjRaw.trim()
+          ? [subjRaw.trim()]
+          : [];
+      const licenseUrl = typeof d.licenseurl === 'string' ? d.licenseurl : undefined;
+      const downloads = Number(d.downloads) || 0;
+      return {
+        identifier,
+        title: readArchiveString(d.title) || identifier,
+        creator: readArchiveString(d.creator) || 'Archival Recording',
+        ...(licenseUrl ? { licenseUrl } : {}),
+        subjects,
+        downloads,
+      };
+    })
+    .filter((d): d is ArchiveDocMeta => d !== null);
+
+  return { docs, rawCount: rawDocs.length, numFound };
 }
 
-const COMPILATION_RE =
-  /best of|collection|jukebox|evergreen|vintagesense|songs\.pk|flvto|download_|playlist|top \d+|radio ceylon|jaimala/i;
-
-async function resolveDoc(
-  doc: ArchiveDoc,
+async function resolveDocWithWorker(
+  doc: ArchiveDocMeta,
   effectiveQuery: string,
   hasUserQuery: boolean,
   signal?: AbortSignal
@@ -203,117 +178,202 @@ async function resolveDoc(
       metadata?: Record<string, unknown>;
       files?: Array<Record<string, unknown>>;
     };
-    const files = Array.isArray(json.files) ? json.files : [];
-    const candidates: ArchiveCandidate[] = [];
-
-    for (const file of files) {
-      const name = String(file.name || '').trim();
-      const format = String(file.format || '').trim();
-      if (!name) continue;
-      const lowerName = name.toLowerCase();
-      const lowerFmt = format.toLowerCase();
-      if (lowerName.endsWith('.xml') || lowerName.endsWith('_spectrogram.png')) continue;
-
-      const isMp3 = lowerFmt.includes('mp3') || lowerName.endsWith('.mp3');
-      if (!isMp3) continue;
-
-      const bitrate = parseBitrate(file.bitrate, format, name);
-      if (bitrate < 48) continue;
-      const quality = resolveMp3Quality(bitrate);
-      const encodedPath = name.split('/').map(encodeURIComponent).join('/');
-      const url = `${ARCHIVE_BASE}/download/${encodeURIComponent(doc.identifier)}/${encodedPath}`;
-      const formatLabel = `MP3 ${bitrate}k`;
-      const rawFileTitle = typeof file.title === 'string' ? file.title.trim() : '';
-      const fileTitle =
-        rawFileTitle && !/vintagesense\.com|songs\.pk|unknown/i.test(rawFileTitle)
-          ? cleanTrackTitle(rawFileTitle)
-          : cleanFileLabel(name);
-
-      candidates.push({
-        name,
-        title: fileTitle || cleanFileLabel(name),
-        url,
-        quality,
-        bitrateKbps: bitrate,
-        formatLabel,
-        durationSeconds: parseDuration(file.length),
-        isMp3: true,
-      });
-    }
-
-    if (candidates.length === 0) return [];
-
-    const scored = candidates.map((c) => ({
-      cand: c,
-      match: candidateMatchScore(c, effectiveQuery),
-    }));
-
-    scored.sort((a, b) => {
-      if (b.match !== a.match) return b.match - a.match;
-      const aShort = a.cand.durationSeconds > 0 && a.cand.durationSeconds < 30 ? 1 : 0;
-      const bShort = b.cand.durationSeconds > 0 && b.cand.durationSeconds < 30 ? 1 : 0;
-      if (aShort !== bShort) return aShort - bShort;
-      const brDiff = b.cand.bitrateKbps - a.cand.bitrateKbps;
-      if (brDiff !== 0) return brDiff;
-      return a.cand.name.toLowerCase().localeCompare(b.cand.name.toLowerCase());
-    });
-
     const meta = json.metadata || {};
-    const metaTitle = readString(meta.title) || doc.title || doc.identifier;
-    const isCompilation = COMPILATION_RE.test(metaTitle) || candidates.length >= 4;
+    const files = Array.isArray(json.files) ? json.files : [];
+    if (files.length === 0) return [];
+    return await matchArchiveFolderInWorker(
+      doc,
+      meta,
+      files,
+      effectiveQuery,
+      hasUserQuery,
+      signal
+    );
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    return [];
+  }
+}
 
-    // When a user searches a specific song title inside a compilation album,
-    // surface up to 2 best matching individual MP3 tracks with their real song titles.
-    const picks =
-      hasUserQuery && isCompilation
-        ? scored.filter((s) => s.match > 0).slice(0, 2)
-        : [scored[0]];
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  workerFn: (item: T) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIdx = 0;
+  const count = Math.min(concurrency, items.length);
+  const runners = Array.from({ length: count }, async () => {
+    while (nextIdx < items.length) {
+      if (signal?.aborted) return;
+      const current = items[nextIdx++];
+      await workerFn(current);
+    }
+  });
+  await Promise.all(runners);
+}
 
-    if (picks.length === 0) {
-      picks.push(scored[0]);
+export async function fetchArchiveFolderTracks(
+  identifier: string,
+  signal?: AbortSignal
+): Promise<{ title: string; artist: string; tracks: Track[] }> {
+  const cleanId = identifier.trim();
+  const res = await fetchWithTimeout(
+    `${ARCHIVE_BASE}/metadata/${encodeURIComponent(cleanId)}`,
+    12000,
+    signal
+  );
+  if (!res.ok) throw new Error(`Archive folder HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    metadata?: Record<string, unknown>;
+    files?: Array<Record<string, unknown>>;
+  };
+
+  const meta = json.metadata || {};
+  const files = Array.isArray(json.files) ? json.files : [];
+  return parseFullFolderInWorker(cleanId, meta, files, signal);
+}
+
+export async function searchArchiveTracksDeep(
+  query: string,
+  tag?: string,
+  options: ArchiveSearchOptions = {}
+): Promise<ArchiveSearchResult> {
+  const startPage = Math.max(1, options.startPage ?? 1);
+  const hasUserQuery = query.trim().length > 0;
+  const maxAutoPages = options.maxAutoPages ?? (hasUserQuery ? 5 : 2);
+  const targetMinMatches = options.targetMinMatches ?? (hasUserQuery ? 12 : 8);
+  const rowsPerPage = Math.min(Math.max(options.rowsPerPage ?? 18, 1), 24);
+  const signal = options.signal;
+  const onProgress = options.onProgress;
+  const onPartialTracks = options.onPartialTracks;
+
+  const effectiveTag = hasUserQuery ? undefined : tag;
+  const q = buildQuery(query, effectiveTag);
+  const effectiveQuery =
+    query.trim() ||
+    (effectiveTag && effectiveTag !== 'All' && effectiveTag !== 'Archive' && effectiveTag !== '320k'
+      ? effectiveTag
+      : '');
+
+  const threadCount = getSearchThreadCount();
+  const parallelPageWave = hasUserQuery ? Math.min(3, maxAutoPages) : Math.min(2, maxAutoPages);
+  const folderConcurrency = Math.min(12, Math.max(8, threadCount * 2));
+
+  const out: Track[] = [];
+  const seenUrls = new Set<string>();
+  const seenFolderIds = new Set<string>();
+  let page = startPage;
+  let pagesScanned = 0;
+  let hasMore = true;
+
+  while (pagesScanned < maxAutoPages && hasMore) {
+    if (signal?.aborted) break;
+    const remaining = maxAutoPages - pagesScanned;
+    const waveSize = Math.min(parallelPageWave, remaining);
+    const wavePages = Array.from({ length: waveSize }, (_, i) => page + i);
+
+    if (wavePages.length > 1) {
+      onProgress?.(
+        `Scanning Archive pages ${wavePages[0]}–${wavePages[wavePages.length - 1]} (${threadCount} threads)...`
+      );
+    } else if (pagesScanned > 0) {
+      onProgress?.(`Deep scanning Archive page ${wavePages[0]} (${threadCount} threads)...`);
     }
 
-    const out: Track[] = [];
-    for (let i = 0; i < picks.length; i += 1) {
-      const { cand: best, match } = picks[i];
-      const fallback =
-        candidates.length > 1
-          ? candidates.find((c) => c.url !== best.url && c.bitrateKbps <= best.bitrateKbps)
-          : undefined;
+    const waveResults = await Promise.allSettled(
+      wavePages.map((p) => fetchArchiveSearchPage(q, p, rowsPerPage, signal))
+    );
 
-      const useFileTitle =
-        (hasUserQuery && match > 0 && best.title.length >= 3) ||
-        (isCompilation && best.title.length >= 4);
+    if (signal?.aborted) break;
 
-      const finalTitle = cleanTrackTitle(useFileTitle ? best.title : metaTitle);
-      const track: Track = {
-        id: `archive:${doc.identifier}${picks.length > 1 || useFileTitle ? `:${i}:${best.name.slice(-18)}` : ''}`,
-        title: finalTitle || metaTitle,
-        artist: readString(meta.creator) || doc.creator || 'Archival Recording',
-        source: 'archive',
-        streamUrl: best.url,
-        fallbackStreamUrl: !isCompilation ? fallback?.url : undefined,
-        artworkUrl: `${ARCHIVE_BASE}/services/img/${encodeURIComponent(doc.identifier)}`,
-        durationSeconds: best.durationSeconds,
-        quality: best.quality,
-        bitrateKbps: best.bitrateKbps,
-        formatLabel: best.formatLabel,
-        tags: doc.subjects.length > 0 ? doc.subjects : ['Archive', 'MP3'],
-        license: readString(meta.licenseurl) || doc.licenseUrl || 'Internet Archive Public MP3',
-        downloads: doc.downloads,
-        isMp3: true,
-      };
+    const waveDocs: ArchiveDocMeta[] = [];
+    let anyPageSuccess = false;
+    let firstError: unknown = null;
+    let waveHasMore = true;
 
-      // If the individual track title matched strongly inside the album, always keep it!
-      if (match >= 30 || isRelevantMusicTrack(track, effectiveQuery)) {
-        out.push(track);
+    for (let i = 0; i < waveResults.length; i += 1) {
+      const r = waveResults[i];
+      const pNum = wavePages[i];
+      pagesScanned += 1;
+      if (r.status === 'fulfilled') {
+        anyPageSuccess = true;
+        if (r.value.rawCount < rowsPerPage || (r.value.numFound > 0 && pNum * rowsPerPage >= r.value.numFound)) {
+          waveHasMore = false;
+        }
+        for (const doc of r.value.docs) {
+          if (seenFolderIds.has(doc.identifier)) continue;
+          seenFolderIds.add(doc.identifier);
+          waveDocs.push(doc);
+        }
+      } else if (!firstError) {
+        firstError = r.reason;
       }
     }
 
-    return out;
-  } catch {
-    return [];
+    if (!anyPageSuccess && pagesScanned === wavePages.length && firstError) {
+      throw firstError instanceof Error ? firstError : new Error('Internet Archive search failed');
+    }
+
+    page += wavePages.length;
+    hasMore = waveHasMore;
+
+    if (waveDocs.length === 0) {
+      if (!anyPageSuccess) break;
+      if (!hasMore) break;
+      continue;
+    }
+
+    let completedFolders = 0;
+    onProgress?.(
+      `Matching ${waveDocs.length} Archive folders across ${threadCount} threads...`
+    );
+
+    await runWithConcurrency(
+      waveDocs,
+      folderConcurrency,
+      async (doc) => {
+        if (signal?.aborted) return;
+        const tracks = await resolveDocWithWorker(doc, effectiveQuery, hasUserQuery, signal);
+        completedFolders += 1;
+
+        const fresh: Track[] = [];
+        for (const t of tracks) {
+          if (seenUrls.has(t.streamUrl)) continue;
+          seenUrls.add(t.streamUrl);
+          out.push(t);
+          fresh.push(t);
+        }
+
+        if (fresh.length > 0 && !signal?.aborted) {
+          onPartialTracks?.(fresh);
+        }
+        if (
+          completedFolders % 6 === 0 ||
+          completedFolders === waveDocs.length
+        ) {
+          onProgress?.(
+            `Scanned ${completedFolders}/${waveDocs.length} folders (${threadCount} threads) · ${out.length} match${out.length === 1 ? '' : 'es'}`
+          );
+        }
+      },
+      signal
+    );
+
+    if (out.length >= targetMinMatches) break;
   }
+
+  const ranked = signal?.aborted
+    ? out
+    : await filterAndRankInWorker(out, effectiveQuery, signal);
+
+  return {
+    tracks: ranked,
+    nextPage: page,
+    hasMore,
+    pagesScanned,
+  };
 }
 
 export async function searchArchiveTracks(
@@ -322,69 +382,11 @@ export async function searchArchiveTracks(
   rows = 18,
   signal?: AbortSignal
 ): Promise<Track[]> {
-  const hasUserQuery = query.trim().length > 0;
-  // Do NOT restrict a specific song-title search with the currently selected genre chip.
-  const effectiveTag = hasUserQuery ? undefined : tag;
-  const q = buildQuery(query, effectiveTag);
-  const params = new URLSearchParams();
-  params.set('q', q);
-  for (const field of ['identifier', 'title', 'creator', 'subject', 'licenseurl', 'downloads']) {
-    params.append('fl[]', field);
-  }
-  params.append('sort[]', 'downloads desc');
-  params.set('rows', String(Math.min(Math.max(rows, 1), 24)));
-  params.set('page', '1');
-  params.set('output', 'json');
-
-  const res = await fetchWithTimeout(
-    `${ARCHIVE_BASE}/advancedsearch.php?${params.toString()}`,
-    10000,
-    signal
-  );
-  if (!res.ok) throw new Error(`Internet Archive HTTP ${res.status}`);
-  const json = (await res.json()) as {
-    response?: { docs?: Array<Record<string, unknown>> };
-  };
-  const docs: ArchiveDoc[] = (json.response?.docs || [])
-    .map((d): ArchiveDoc | null => {
-      const identifier = String(d.identifier || '').trim();
-      if (!identifier) return null;
-      const subjRaw = d.subject;
-      const subjects = Array.isArray(subjRaw)
-        ? subjRaw.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
-        : typeof subjRaw === 'string' && subjRaw.trim()
-          ? [subjRaw.trim()]
-          : [];
-      const licenseUrl = typeof d.licenseurl === 'string' ? d.licenseurl : undefined;
-      const downloads = Number(d.downloads) || 0;
-      return {
-        identifier,
-        title: readString(d.title) || identifier,
-        creator: readString(d.creator) || 'Archival Recording',
-        ...(licenseUrl ? { licenseUrl } : {}),
-        subjects,
-        downloads,
-      };
-    })
-    .filter((d): d is ArchiveDoc => d !== null);
-
-  const effectiveQuery =
-    query.trim() ||
-    (effectiveTag && effectiveTag !== 'All' && effectiveTag !== 'Archive' && effectiveTag !== '320k'
-      ? effectiveTag
-      : '');
-  const out: Track[] = [];
-  const batchSize = 6;
-  for (let i = 0; i < docs.length; i += batchSize) {
-    if (signal?.aborted) return [];
-    const batch = await Promise.all(
-      docs
-        .slice(i, i + batchSize)
-        .map((doc) => resolveDoc(doc, effectiveQuery, hasUserQuery, signal))
-    );
-    for (const tracks of batch) {
-      for (const t of tracks) out.push(t);
-    }
-  }
-  return rankTracksForSearch(out, effectiveQuery);
+  const res = await searchArchiveTracksDeep(query, tag, {
+    startPage: 1,
+    maxAutoPages: query.trim() ? 4 : 2,
+    rowsPerPage: rows,
+    signal,
+  });
+  return res.tracks;
 }

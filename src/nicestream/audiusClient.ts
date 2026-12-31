@@ -1,8 +1,7 @@
+import { filterAndRankInWorker, getSearchThreadCount } from './searchWorkerPool';
 import {
   cleanTrackTitle,
-  isRelevantMusicTrack,
   normalizeSearchQuery,
-  rankTracksForSearch,
   Track,
 } from './types';
 
@@ -134,38 +133,65 @@ async function fetchAudiusQuery(
   base: string,
   q: string,
   limit: number,
+  offset = 0,
   signal?: AbortSignal
-): Promise<Track[]> {
-  const url = `${base}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}`;
+): Promise<{ tracks: Track[]; rawCount: number }> {
+  const url = `${base}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}&offset=${offset}`;
   const res = await fetchWithTimeout(url, 9500, signal);
   if (!res.ok) {
     if (base !== DEFAULT_AUDIUS_BASE) {
       cachedHost = null;
       const retry = await fetchWithTimeout(
-        `${DEFAULT_AUDIUS_BASE}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}`,
+        `${DEFAULT_AUDIUS_BASE}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}&offset=${offset}`,
         9500,
         signal
       );
-      if (retry.ok) return parseAudiusTracks(await retry.json(), DEFAULT_AUDIUS_BASE);
+      if (retry.ok) {
+        const json = (await retry.json()) as { data?: unknown[] };
+        const rawCount = Array.isArray(json.data) ? json.data.length : 0;
+        return { tracks: parseAudiusTracks(json, DEFAULT_AUDIUS_BASE), rawCount };
+      }
     }
     throw new Error(`Audius HTTP ${res.status}`);
   }
-  return parseAudiusTracks(await res.json(), base);
+  const json = (await res.json()) as { data?: unknown[] };
+  const rawCount = Array.isArray(json.data) ? json.data.length : 0;
+  return { tracks: parseAudiusTracks(json, base), rawCount };
 }
 
-export async function searchAudiusTracks(
+export interface AudiusSearchResult {
+  tracks: Track[];
+  nextOffset: number;
+  hasMore: boolean;
+  pagesScanned: number;
+}
+
+export interface AudiusSearchOptions {
+  startOffset?: number;
+  maxAutoPages?: number;
+  targetMinMatches?: number;
+  limit?: number;
+  signal?: AbortSignal;
+  onProgress?: (msg: string) => void;
+  onPartialTracks?: (tracks: Track[]) => void;
+}
+
+export async function searchAudiusTracksDeep(
   query: string,
   tag?: string,
-  limit = 24,
-  signal?: AbortSignal
-): Promise<Track[]> {
+  options: AudiusSearchOptions = {}
+): Promise<AudiusSearchResult> {
+  const signal = options.signal;
+  const onProgress = options.onProgress;
+  const onPartialTracks = options.onPartialTracks;
+  const startOffset = Math.max(0, options.startOffset ?? 0);
+  const limit = Math.min(Math.max(options.limit ?? 25, 1), 40);
+
   const base = await resolveAudiusHost(signal);
   const normalizedQ = normalizeSearchQuery(query);
   const cleanTag =
     tag && tag !== 'All' && tag !== 'Archive' && tag !== '320k' ? tag.trim() : '';
 
-  // When user types a specific song title, search strictly for that title instead
-  // of locking it to the previously selected genre chip.
   const effectiveFilter = normalizedQ || cleanTag;
   const lowerEffective = effectiveFilter.toLowerCase();
 
@@ -182,52 +208,126 @@ export async function searchAudiusTracks(
     queryBatch = [cleanTag];
   }
 
-  const perQuery = queryBatch.length > 1 ? Math.max(10, Math.ceil(limit / 2)) : Math.max(limit, 30);
-  const settled = await Promise.allSettled(
-    queryBatch.map((q) => fetchAudiusQuery(base, q, perQuery, signal))
-  );
+  const maxAutoPages = options.maxAutoPages ?? (normalizedQ && queryBatch.length === 1 ? 4 : 1);
+  const threadCount = getSearchThreadCount();
 
   const seen = new Set<string>();
   const combined: Track[] = [];
   let firstError: unknown = null;
+  let offset = startOffset;
+  let pagesScanned = 0;
+  let hasMore = true;
 
-  for (const r of settled) {
-    if (r.status === 'fulfilled') {
-      for (const track of r.value) {
-        if (seen.has(track.id)) continue;
-        if (!isRelevantMusicTrack(track, effectiveFilter)) continue;
-        seen.add(track.id);
-        combined.push(track);
+  if (queryBatch.length > 1) {
+    const perQuery = Math.max(10, Math.ceil(limit / 2));
+    const settled = await Promise.allSettled(
+      queryBatch.map(async (q) => {
+        const res = await fetchAudiusQuery(base, q, perQuery, offset, signal);
+        const fresh = await filterAndRankInWorker(res.tracks, effectiveFilter, signal);
+        const unique: Track[] = [];
+        for (const t of fresh) {
+          if (seen.has(t.id)) continue;
+          seen.add(t.id);
+          combined.push(t);
+          unique.push(t);
+        }
+        if (unique.length > 0 && !signal?.aborted) onPartialTracks?.(unique);
+        return res;
+      })
+    );
+    pagesScanned = 1;
+    let anyFull = false;
+    for (const r of settled) {
+      if (r.status === 'fulfilled') {
+        if (r.value.rawCount >= perQuery) anyFull = true;
+      } else if (!firstError) {
+        firstError = r.reason;
       }
-    } else if (!firstError) {
-      firstError = r.reason;
     }
+    offset += perQuery;
+    hasMore = anyFull;
+  } else {
+    // Launch offset pages in parallel so Audius deep search finishes in 1 round-trip.
+    const singleQ = queryBatch[0];
+    const offsets = Array.from({ length: maxAutoPages }, (_, i) => startOffset + i * limit);
+    if (offsets.length > 1) {
+      onProgress?.(`Scanning ${offsets.length} Audius pages in parallel (${threadCount} threads)...`);
+    }
+    const settled = await Promise.allSettled(
+      offsets.map(async (pageOffset) => {
+        const res = await fetchAudiusQuery(base, singleQ, limit, pageOffset, signal);
+        const fresh = await filterAndRankInWorker(res.tracks, effectiveFilter, signal);
+        const unique: Track[] = [];
+        for (const t of fresh) {
+          if (seen.has(t.id)) continue;
+          seen.add(t.id);
+          combined.push(t);
+          unique.push(t);
+        }
+        if (unique.length > 0 && !signal?.aborted) onPartialTracks?.(unique);
+        return res;
+      })
+    );
+    pagesScanned = offsets.length;
+    offset = startOffset + offsets.length * limit;
+    let anyFullLast = false;
+    let anyOk = false;
+    for (let i = 0; i < settled.length; i += 1) {
+      const r = settled[i];
+      if (r.status === 'fulfilled') {
+        anyOk = true;
+        if (r.value.rawCount >= limit) anyFullLast = true;
+      } else if (!firstError) {
+        firstError = r.reason;
+      }
+    }
+    hasMore = anyOk && anyFullLast;
   }
 
-  // Fallback for multi-word Roman-Hindi song titles (e.g. "aaj jaane ki zid" -> "aaj jaane" or "lag ja gale" -> "lagjagale").
+  // Fallback for multi-word Roman-Hindi song titles when still low on matches.
   const words = normalizedQ.split(/\s+/).filter((w) => w.length >= 2);
-  if (combined.length < 3 && words.length >= 2 && !signal?.aborted) {
+  if (startOffset === 0 && combined.length < 3 && words.length >= 2 && !signal?.aborted) {
     const fallbackQueries = [words.slice(0, 2).join(' '), words.join('')].filter(
       (fq, idx, arr) => fq !== normalizedQ && arr.indexOf(fq) === idx
     );
-    const fbSettled = await Promise.allSettled(
-      fallbackQueries.map((fq) => fetchAudiusQuery(base, fq, 20, signal))
-    );
-    for (const r of fbSettled) {
-      if (r.status === 'fulfilled') {
-        for (const track of r.value) {
-          if (seen.has(track.id)) continue;
-          if (!isRelevantMusicTrack(track, effectiveFilter)) continue;
-          seen.add(track.id);
-          combined.push(track);
+    await Promise.allSettled(
+      fallbackQueries.map(async (fq) => {
+        const res = await fetchAudiusQuery(base, fq, 20, 0, signal);
+        const fresh = await filterAndRankInWorker(res.tracks, effectiveFilter, signal);
+        const unique: Track[] = [];
+        for (const t of fresh) {
+          if (seen.has(t.id)) continue;
+          seen.add(t.id);
+          combined.push(t);
+          unique.push(t);
         }
-      }
-    }
+        if (unique.length > 0 && !signal?.aborted) onPartialTracks?.(unique);
+      })
+    );
   }
 
   if (combined.length === 0 && firstError && !signal?.aborted) {
     throw firstError instanceof Error ? firstError : new Error('Audius search failed');
   }
 
-  return rankTracksForSearch(combined, effectiveFilter);
+  const ranked = signal?.aborted
+    ? combined
+    : await filterAndRankInWorker(combined, effectiveFilter, signal);
+
+  return {
+    tracks: ranked,
+    nextOffset: offset,
+    hasMore,
+    pagesScanned,
+  };
+}
+
+export async function searchAudiusTracks(
+  query: string,
+  tag?: string,
+  limit = 24,
+  signal?: AbortSignal
+): Promise<Track[]> {
+  const res = await searchAudiusTracksDeep(query, tag, { limit, signal });
+  return res.tracks;
 }

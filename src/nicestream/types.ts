@@ -22,6 +22,8 @@ export interface Track {
   favoriteCount?: number;
   downloads?: number;
   isMp3?: boolean;
+  archiveIdentifier?: string;
+  archiveFileCount?: number;
   addedAtMs?: number;
   cachedSizeBytes?: number;
 }
