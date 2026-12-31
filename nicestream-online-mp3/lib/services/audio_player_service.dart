@@ -164,26 +164,26 @@ class NiceStreamAudioHandler extends BaseAudioHandler
     }
   }
 
-  /// A conservative voice-clarity curve: tame low-frequency muddiness and
-  /// gently lift speech presence. Band layout is device-dependent.
+  /// A warm, smooth listening curve: gently support low mids while softening
+  /// presence and treble to avoid sharp or piercing vocals. Band layout varies.
   Future<void> _applyVoiceClarityPreset() async {
     try {
       final parameters = await _equalizer.parameters;
       for (final band in parameters.bands) {
         final hz = band.centerFrequency;
         final gain = hz < 120
-            ? -1.0
+            ? 0.5
             : hz < 350
-                ? -1.5
+                ? 0.8
                 : hz < 900
-                    ? 0.0
+                    ? 0.3
                     : hz < 1800
-                        ? 1.0
+                        ? 0.2
                         : hz < 5000
-                            ? 1.8
+                            ? -0.8
                             : hz < 10000
-                                ? 0.8
-                                : 0.0;
+                                ? -1.2
+                                : -0.8;
         await band.setGain(gain.clamp(parameters.minDecibels, parameters.maxDecibels).toDouble());
       }
     } catch (_) {
