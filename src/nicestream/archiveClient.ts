@@ -1,5 +1,7 @@
 import {
   AudioQuality,
+  cleanTrackTitle,
+  isRelevantMusicTrack,
   normalizeSearchQuery,
   rankTracksForSearch,
   Track,
@@ -18,6 +20,7 @@ interface ArchiveDoc {
 
 interface ArchiveCandidate {
   name: string;
+  title: string;
   url: string;
   quality: AudioQuality;
   bitrateKbps: number;
@@ -26,9 +29,21 @@ interface ArchiveCandidate {
   isMp3: boolean;
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 10000): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 10000,
+  externalSignal?: AbortSignal
+): Promise<Response> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      window.clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
     return await fetch(url, {
       signal: controller.signal,
@@ -36,6 +51,7 @@ async function fetchWithTimeout(url: string, timeoutMs = 10000): Promise<Respons
     });
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -45,25 +61,46 @@ function buildQuery(query: string, tag?: string): string {
   const skipTags = new Set(['all', 'archive', '320k']);
   const useTag = cleanTag && !skipTags.has(cleanTag.toLowerCase());
 
-  // Require MP3 format availability on Archive for fast smooth playback.
-  const parts = ['mediatype:(audio)', 'format:(MP3 OR "VBR MP3" OR "128Kbps MP3" OR "64Kbps MP3")'];
+  const parts = [
+    'mediatype:(audio)',
+    '-identifier:(gov.uscourts)',
+    '-title:(quran OR interview OR podcast OR lecture OR sermon)',
+  ];
+
+  const effectiveLower = (cleanQ || cleanTag).toLowerCase();
+
+  if (effectiveLower === 'pakistani ghazal' || effectiveLower === 'urdu ghazal') {
+    parts.push(
+      '(title:("mehdi hassan" OR "ghulam ali" OR "farida khanum" OR "iqbal bano" OR "abida parveen" OR "urdu ghazal" OR "pakistani ghazal") OR creator:("mehdi hassan" OR "ghulam ali" OR "farida khanum" OR "iqbal bano"))'
+    );
+    return parts.join(' AND ');
+  }
+
   if (cleanQ) {
     const words = cleanQ.split(/\s+/).filter((w) => w.length >= 2);
     if (words.length > 1) {
       parts.push(
-        `(title:("${cleanQ}") OR creator:("${cleanQ}") OR (${words.join(' AND ')}))`
+        `(title:("${cleanQ}") OR creator:("${cleanQ}") OR (title:(${words.join(' AND ')})))`
       );
     } else {
-      parts.push(`(title:("${cleanQ}") OR creator:("${cleanQ}") OR subject:("${cleanQ}") OR "${cleanQ}")`);
+      parts.push(`(title:("${cleanQ}") OR creator:("${cleanQ}") OR subject:("${cleanQ}"))`);
     }
   }
-  if (useTag) {
-    parts.push(`(subject:("${cleanTag}") OR title:("${cleanTag}") OR "${cleanTag}")`);
+
+  if (useTag && cleanTag.toLowerCase() !== 'pakistani ghazal') {
+    if (cleanTag.toLowerCase() === 'ghazal') {
+      parts.push(
+        '(title:(ghazal OR "mehdi hassan" OR "ghulam ali" OR "jagjit singh" OR "farida khanum") OR subject:(ghazal))'
+      );
+    } else {
+      parts.push(`(title:("${cleanTag}") OR subject:("${cleanTag}"))`);
+    }
   } else if (!cleanQ) {
     parts.push(
-      '(ghazal OR sufi OR qawwali OR hindustani OR urdu OR hindi OR punjabi OR "mehdi hassan" OR "jagjit singh" OR "nusrat")'
+      '(title:("mehdi hassan" OR "ghulam ali" OR "farida khanum" OR "nusrat" OR "jagjit singh" OR "bollywood" OR "ghazal" OR "qawwali"))'
     );
   }
+
   return parts.join(' AND ');
 }
 
@@ -106,11 +143,22 @@ function readString(value: unknown): string {
   return String(value || '').trim();
 }
 
-async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
+function cleanFileLabel(filename: string): string {
+  const base = filename.split('/').pop() || filename;
+  return cleanTrackTitle(base.replace(/\.mp3$/i, '').replace(/-/g, ' '));
+}
+
+async function resolveDoc(
+  doc: ArchiveDoc,
+  effectiveQuery: string,
+  signal?: AbortSignal
+): Promise<Track | null> {
   try {
+    if (signal?.aborted) return null;
     const res = await fetchWithTimeout(
       `${ARCHIVE_BASE}/metadata/${encodeURIComponent(doc.identifier)}`,
-      9000
+      8500,
+      signal
     );
     if (!res.ok) return null;
     const json = (await res.json()) as {
@@ -128,19 +176,25 @@ async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
       const lowerFmt = format.toLowerCase();
       if (lowerName.endsWith('.xml') || lowerName.endsWith('_spectrogram.png')) continue;
 
-      // Strictly keep MP3 files for smooth, lightweight playback up to 320kbps.
       const isMp3 = lowerFmt.includes('mp3') || lowerName.endsWith('.mp3');
       if (!isMp3) continue;
 
       const bitrate = parseBitrate(file.bitrate, format, name);
-      if (bitrate < 64) continue;
+      if (bitrate < 48) continue;
       const quality = resolveMp3Quality(bitrate);
       const encodedPath = name.split('/').map(encodeURIComponent).join('/');
       const url = `${ARCHIVE_BASE}/download/${encodeURIComponent(doc.identifier)}/${encodedPath}`;
       const formatLabel = `MP3 ${bitrate}k`;
+      const fileTitle =
+        typeof file.title === 'string' &&
+        file.title.trim() &&
+        !/vintagesense\.com/i.test(file.title)
+          ? cleanTrackTitle(file.title)
+          : cleanFileLabel(name);
 
       candidates.push({
         name,
+        title: fileTitle,
         url,
         quality,
         bitrateKbps: bitrate,
@@ -152,11 +206,20 @@ async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
 
     if (candidates.length === 0) return null;
 
-    // Prefer highest smooth MP3 bitrate up to 320kbps, and prefer full-length tracks over tiny clips.
+    const qTokens = normalizeSearchQuery(effectiveQuery)
+      .split(/\s+/)
+      .filter((t) => t.length >= 3);
+
+    // Prefer MP3 file matching user's search words, then smooth bitrate (>=96k up to 320k), then full-length duration.
     candidates.sort((a, b) => {
+      const aMatch = qTokens.filter((t) => `${a.title} ${a.name}`.toLowerCase().includes(t)).length;
+      const bMatch = qTokens.filter((t) => `${b.title} ${b.name}`.toLowerCase().includes(t)).length;
+      if (bMatch !== aMatch) return bMatch - aMatch;
+
       const aShort = a.durationSeconds > 0 && a.durationSeconds < 30 ? 1 : 0;
       const bShort = b.durationSeconds > 0 && b.durationSeconds < 30 ? 1 : 0;
       if (aShort !== bShort) return aShort - bShort;
+
       const brDiff = b.bitrateKbps - a.bitrateKbps;
       if (brDiff !== 0) return brDiff;
       return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
@@ -169,9 +232,16 @@ async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
         : undefined;
 
     const meta = json.metadata || {};
-    return {
+    const metaTitle = readString(meta.title) || doc.title || doc.identifier;
+    const finalTitle = cleanTrackTitle(
+      /vintagesense|songs\.pk|flvto|download_/i.test(metaTitle) && best.title.length > 4
+        ? best.title
+        : metaTitle
+    );
+
+    const track: Track = {
       id: `archive:${doc.identifier}`,
-      title: readString(meta.title) || doc.title || doc.identifier,
+      title: finalTitle,
       artist: readString(meta.creator) || doc.creator || 'Archival Recording',
       source: 'archive',
       streamUrl: best.url,
@@ -186,6 +256,9 @@ async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
       downloads: doc.downloads,
       isMp3: true,
     };
+
+    if (!isRelevantMusicTrack(track, effectiveQuery)) return null;
+    return track;
   } catch {
     return null;
   }
@@ -194,7 +267,8 @@ async function resolveDoc(doc: ArchiveDoc): Promise<Track | null> {
 export async function searchArchiveTracks(
   query: string,
   tag?: string,
-  rows = 16
+  rows = 16,
+  signal?: AbortSignal
 ): Promise<Track[]> {
   const q = buildQuery(query, tag);
   const params = new URLSearchParams();
@@ -207,7 +281,11 @@ export async function searchArchiveTracks(
   params.set('page', '1');
   params.set('output', 'json');
 
-  const res = await fetchWithTimeout(`${ARCHIVE_BASE}/advancedsearch.php?${params.toString()}`, 10000);
+  const res = await fetchWithTimeout(
+    `${ARCHIVE_BASE}/advancedsearch.php?${params.toString()}`,
+    10000,
+    signal
+  );
   if (!res.ok) throw new Error(`Internet Archive HTTP ${res.status}`);
   const json = (await res.json()) as {
     response?: { docs?: Array<Record<string, unknown>> };
@@ -235,13 +313,17 @@ export async function searchArchiveTracks(
     })
     .filter((d): d is ArchiveDoc => d !== null);
 
+  const effectiveQuery = query.trim() || (tag && tag !== 'All' && tag !== 'Archive' && tag !== '320k' ? tag : '');
   const out: Track[] = [];
-  const batchSize = 5;
+  const batchSize = 6;
   for (let i = 0; i < docs.length; i += batchSize) {
-    const batch = await Promise.all(docs.slice(i, i + batchSize).map(resolveDoc));
+    if (signal?.aborted) return [];
+    const batch = await Promise.all(
+      docs.slice(i, i + batchSize).map((doc) => resolveDoc(doc, effectiveQuery, signal))
+    );
     for (const t of batch) {
       if (t) out.push(t);
     }
   }
-  return rankTracksForSearch(out, query || tag || '');
+  return rankTracksForSearch(out, effectiveQuery);
 }

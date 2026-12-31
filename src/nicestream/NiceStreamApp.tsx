@@ -19,6 +19,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Video,
   Volume2,
   VolumeX,
   X,
@@ -27,6 +28,8 @@ import {
 } from 'lucide-react';
 import { searchArchiveTracks } from './archiveClient';
 import { searchAudiusTracks } from './audiusClient';
+import YouTubePanel from './YouTubePanel';
+import { YouTubeTrackItem } from './youtubeClient';
 import {
   cacheTrackOffline,
   deleteCachedTrack,
@@ -48,6 +51,7 @@ import {
   DiscoveryTag,
   formatBytes,
   formatDuration,
+  isRelevantMusicTrack,
   Playlist,
   qualityBadge,
   rankTracksForSearch,
@@ -56,7 +60,7 @@ import {
   Track,
 } from './types';
 
-type TabId = 'home' | 'favorites' | 'downloads';
+type TabId = 'home' | 'youtube' | 'favorites' | 'downloads';
 
 function TrackArtwork({
   url,
@@ -127,6 +131,7 @@ export default function NiceStreamApp() {
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [playlistModalTrack, setPlaylistModalTrack] = useState<Track | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [activeYouTubeVideo, setActiveYouTubeVideo] = useState<YouTubeTrackItem | null>(null);
 
   // Audio playback state
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -178,7 +183,15 @@ export default function NiceStreamApp() {
     }
   }, [volume, muted]);
 
+  const requestIdRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
   const loadCatalog = useCallback(async () => {
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const myReqId = ++requestIdRef.current;
+
     setIsLoading(true);
     setLoadError(null);
     const wantAudius =
@@ -196,11 +209,20 @@ export default function NiceStreamApp() {
         ? undefined
         : selectedTag;
 
+    const effectiveQuery = debouncedQuery || effectiveTag || '';
     const tasks: Array<Promise<Track[]>> = [];
-    if (wantAudius) tasks.push(searchAudiusTracks(debouncedQuery, effectiveTag, 20));
-    if (wantArchive) tasks.push(searchArchiveTracks(debouncedQuery, effectiveTag, 16));
+    if (wantAudius) {
+      tasks.push(searchAudiusTracks(debouncedQuery, effectiveTag, 24, controller.signal));
+    }
+    if (wantArchive) {
+      tasks.push(searchArchiveTracks(debouncedQuery, effectiveTag, 18, controller.signal));
+    }
 
     const settled = await Promise.allSettled(tasks);
+    if (myReqId !== requestIdRef.current || controller.signal.aborted) {
+      return;
+    }
+
     const merged: Track[] = [];
     const seen = new Set<string>();
     const errors: string[] = [];
@@ -213,7 +235,7 @@ export default function NiceStreamApp() {
             merged.push(t);
           }
         }
-      } else {
+      } else if (!(r.reason instanceof DOMException && r.reason.name === 'AbortError')) {
         errors.push(r.reason instanceof Error ? r.reason.message : 'Network error');
       }
     }
@@ -222,10 +244,10 @@ export default function NiceStreamApp() {
       if (t.isMp3 === false || t.quality === 'flac') return false;
       if (selectedTag === '320k') return t.quality === 'kbps320' || t.bitrateKbps >= 256;
       if (selectedTag === 'Archive') return t.source === 'archive';
-      return true;
+      return isRelevantMusicTrack(t, effectiveQuery);
     });
 
-    setTracks(rankTracksForSearch(filtered, debouncedQuery || effectiveTag || ''));
+    setTracks(rankTracksForSearch(filtered, effectiveQuery));
     if (filtered.length === 0 && errors.length > 0) {
       setLoadError(`Could not reach open MP3 APIs (${errors.join(' · ')}).`);
     }
@@ -234,6 +256,9 @@ export default function NiceStreamApp() {
 
   useEffect(() => {
     void loadCatalog();
+    return () => {
+      searchAbortRef.current?.abort();
+    };
   }, [loadCatalog]);
 
   const recordPlayed = useCallback((track: Track) => {
@@ -293,8 +318,17 @@ export default function NiceStreamApp() {
     [downloadIds, recordPlayed]
   );
 
+  const handleSelectYouTubeVideo = useCallback((video: YouTubeTrackItem | null) => {
+    if (video && audioRef.current) {
+      audioRef.current.pause();
+      setIsPlaying(false);
+    }
+    setActiveYouTubeVideo(video);
+  }, []);
+
   const playTrack = useCallback(
     (track: Track, contextList: Track[]) => {
+      setActiveYouTubeVideo(null);
       if (currentTrack?.id === track.id && audioRef.current) {
         if (isPlaying) {
           audioRef.current.pause();
@@ -350,6 +384,7 @@ export default function NiceStreamApp() {
       audio.pause();
       setIsPlaying(false);
     } else {
+      setActiveYouTubeVideo(null);
       void audio.play();
       setIsPlaying(true);
     }
@@ -568,7 +603,7 @@ export default function NiceStreamApp() {
 
           {!phonePreview && (
             <nav className="hidden md:flex items-center gap-6 mr-3 text-sm font-medium">
-              {(['home', 'favorites', 'downloads'] as TabId[]).map((tab) => (
+              {(['home', 'youtube', 'favorites', 'downloads'] as TabId[]).map((tab) => (
                 <button
                   key={tab}
                   type="button"
@@ -579,7 +614,7 @@ export default function NiceStreamApp() {
                       : 'border-transparent text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white'
                   }`}
                 >
-                  {tab === 'home' ? 'Discover' : tab}
+                  {tab === 'home' ? 'Discover' : tab === 'youtube' ? 'YouTube' : tab}
                 </button>
               ))}
             </nav>
@@ -623,6 +658,14 @@ export default function NiceStreamApp() {
             : 'max-w-[1280px] w-full mx-auto px-4 sm:px-6 pt-5 pb-32 grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-8 items-start'
         }`}
       >
+        {activeTab === 'youtube' ? (
+          <YouTubePanel
+            isDark={isDark}
+            phonePreview={phonePreview}
+            activeVideo={activeYouTubeVideo}
+            onSelectVideo={handleSelectYouTubeVideo}
+          />
+        ) : (
         <section className="min-w-0">
           {activeTab === 'home' && (
             <>
@@ -633,7 +676,12 @@ export default function NiceStreamApp() {
                   type="search"
                   value={searchInput}
                   onChange={(e) => setSearchInput(e.target.value)}
-                  placeholder="Search MP3: Ghazal, Qawwali, Sufi, Hindi, Urdu, Punjabi..."
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      setDebouncedQuery(searchInput.trim());
+                    }
+                  }}
+                  placeholder="Search Mehdi Hassan, Ghulam Ali, Qawwali, Bollywood..."
                   className={`w-full h-11 pl-10 pr-10 text-sm rounded-xl border outline-none transition-colors ${
                     isDark
                       ? 'bg-[#16161f] border-[#292935] text-white placeholder:text-slate-500 focus:border-[#ff4d5a]'
@@ -876,6 +924,7 @@ export default function NiceStreamApp() {
             </div>
           )}
         </section>
+        )}
 
         {/* Desktop Sticky Now Playing & Queue Panel */}
         {!phonePreview && (
@@ -992,7 +1041,7 @@ export default function NiceStreamApp() {
       </main>
 
       {/* Docked Mini Player */}
-      {currentTrack && (
+      {currentTrack && !activeYouTubeVideo && (
         <div
           className={`${
             phonePreview ? 'px-2.5 pb-2' : 'fixed bottom-[64px] md:bottom-0 left-0 right-0 z-30'
@@ -1146,6 +1195,7 @@ export default function NiceStreamApp() {
         {(
           [
             { id: 'home', label: 'Home', Icon: Home },
+            { id: 'youtube', label: 'YouTube', Icon: Video },
             { id: 'favorites', label: 'Favorites', Icon: Heart },
             { id: 'downloads', label: 'Downloads', Icon: Download },
           ] as const

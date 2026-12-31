@@ -1,13 +1,31 @@
-import { normalizeSearchQuery, rankTracksForSearch, Track } from './types';
+import {
+  cleanTrackTitle,
+  isRelevantMusicTrack,
+  normalizeSearchQuery,
+  rankTracksForSearch,
+  Track,
+} from './types';
 
 const DEFAULT_AUDIUS_BASE = 'https://api.audius.co';
 const APP_NAME = 'NiceStream';
 
 let cachedHost: string | null = null;
 
-async function fetchWithTimeout(url: string, timeoutMs = 9000): Promise<Response> {
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 9000,
+  externalSignal?: AbortSignal
+): Promise<Response> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const onAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      window.clearTimeout(timer);
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    externalSignal.addEventListener('abort', onAbort, { once: true });
+  }
   try {
     return await fetch(url, {
       signal: controller.signal,
@@ -15,13 +33,14 @@ async function fetchWithTimeout(url: string, timeoutMs = 9000): Promise<Response
     });
   } finally {
     window.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onAbort);
   }
 }
 
-async function resolveAudiusHost(): Promise<string> {
+async function resolveAudiusHost(signal?: AbortSignal): Promise<string> {
   if (cachedHost) return cachedHost;
   try {
-    const res = await fetchWithTimeout(DEFAULT_AUDIUS_BASE, 5500);
+    const res = await fetchWithTimeout(DEFAULT_AUDIUS_BASE, 5500, signal);
     if (res.ok) {
       const json = (await res.json()) as { data?: unknown };
       if (Array.isArray(json.data)) {
@@ -51,10 +70,11 @@ function parseAudiusTracks(payload: unknown, apiBase: string): Track[] {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
     const id = String(item.id || '').trim();
-    const title = String(item.title || '').trim();
-    if (!id || !title) continue;
+    const rawTitle = String(item.title || '').trim();
+    if (!id || !rawTitle) continue;
     if (item.is_streamable === false) continue;
 
+    const title = cleanTrackTitle(rawTitle);
     const user = (item.user && typeof item.user === 'object'
       ? item.user
       : {}) as Record<string, unknown>;
@@ -110,15 +130,21 @@ function parseAudiusTracks(payload: unknown, apiBase: string): Track[] {
   return tracks;
 }
 
-async function fetchAudiusQuery(base: string, q: string, limit: number): Promise<Track[]> {
+async function fetchAudiusQuery(
+  base: string,
+  q: string,
+  limit: number,
+  signal?: AbortSignal
+): Promise<Track[]> {
   const url = `${base}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}`;
-  const res = await fetchWithTimeout(url, 9500);
+  const res = await fetchWithTimeout(url, 9500, signal);
   if (!res.ok) {
     if (base !== DEFAULT_AUDIUS_BASE) {
       cachedHost = null;
       const retry = await fetchWithTimeout(
         `${DEFAULT_AUDIUS_BASE}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=${APP_NAME}&limit=${limit}`,
-        9500
+        9500,
+        signal
       );
       if (retry.ok) return parseAudiusTracks(await retry.json(), DEFAULT_AUDIUS_BASE);
     }
@@ -130,25 +156,33 @@ async function fetchAudiusQuery(base: string, q: string, limit: number): Promise
 export async function searchAudiusTracks(
   query: string,
   tag?: string,
-  limit = 20
+  limit = 24,
+  signal?: AbortSignal
 ): Promise<Track[]> {
-  const base = await resolveAudiusHost();
+  const base = await resolveAudiusHost(signal);
   const normalizedQ = normalizeSearchQuery(query);
   const cleanTag =
     tag && tag !== 'All' && tag !== 'Archive' && tag !== '320k' ? tag.trim() : '';
 
-  // When browsing Home without a search term, merge focused South Asian queries
-  // instead of a single over-constrained multi-word string.
-  const queryBatch =
-    !normalizedQ && !cleanTag
-      ? ['ghazal', 'sufi', 'hindi']
-      : normalizedQ && cleanTag && !normalizedQ.includes(cleanTag.toLowerCase())
-        ? [normalizedQ, `${normalizedQ} ${cleanTag}`]
-        : [normalizedQ || cleanTag];
+  const effectiveFilter = normalizedQ || cleanTag;
+  const lowerEffective = effectiveFilter.toLowerCase();
 
-  const perQuery = queryBatch.length > 1 ? Math.max(8, Math.ceil(limit / 2)) : limit;
+  let queryBatch: string[];
+  if (!normalizedQ && !cleanTag) {
+    queryBatch = ['qawwali', 'bollywood', 'mehdi hassan', 'punjabi'];
+  } else if (lowerEffective === 'pakistani ghazal' || lowerEffective === 'urdu ghazal') {
+    queryBatch = ['mehdi hassan', 'ghulam ali', 'farida khanum', 'urdu ghazal'];
+  } else if (lowerEffective === 'ghazal') {
+    queryBatch = ['urdu ghazal', 'jagjit singh', 'mehdi hassan', 'ghulam ali'];
+  } else if (normalizedQ && cleanTag && !normalizedQ.includes(cleanTag.toLowerCase())) {
+    queryBatch = [normalizedQ, `${normalizedQ} ${cleanTag}`];
+  } else {
+    queryBatch = [normalizedQ || cleanTag];
+  }
+
+  const perQuery = queryBatch.length > 1 ? Math.max(8, Math.ceil(limit / 2)) : Math.max(limit, 25);
   const settled = await Promise.allSettled(
-    queryBatch.map((q) => fetchAudiusQuery(base, q, perQuery))
+    queryBatch.map((q) => fetchAudiusQuery(base, q, perQuery, signal))
   );
 
   const seen = new Set<string>();
@@ -158,19 +192,19 @@ export async function searchAudiusTracks(
   for (const r of settled) {
     if (r.status === 'fulfilled') {
       for (const track of r.value) {
-        if (!seen.has(track.id)) {
-          seen.add(track.id);
-          combined.push(track);
-        }
+        if (seen.has(track.id)) continue;
+        if (!isRelevantMusicTrack(track, effectiveFilter)) continue;
+        seen.add(track.id);
+        combined.push(track);
       }
     } else if (!firstError) {
       firstError = r.reason;
     }
   }
 
-  if (combined.length === 0 && firstError) {
+  if (combined.length === 0 && firstError && !signal?.aborted) {
     throw firstError instanceof Error ? firstError : new Error('Audius search failed');
   }
 
-  return rankTracksForSearch(combined, normalizedQ || cleanTag);
+  return rankTracksForSearch(combined, effectiveFilter);
 }

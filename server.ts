@@ -3452,6 +3452,177 @@ ${prompt}`;
     }
   });
 
+  // Official YouTube Data API v3 search proxy (server-side key only; embeddable music videos, zero audio extraction).
+  const ytRateLimits = new Map<string, { count: number; resetAt: number }>();
+  const decodeBasicEntities = (input: string): string =>
+    input
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>');
+
+  const parseIsoDurationSeconds = (iso: string): number => {
+    const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
+    if (!match) return 0;
+    const h = Number(match[1] || 0);
+    const m = Number(match[2] || 0);
+    const s = Number(match[3] || 0);
+    return h * 3600 + m * 60 + s;
+  };
+
+  app.get('/api/youtube/search', async (req, res) => {
+    const apiKey = (process.env.YOUTUBE_API_KEY || '').trim();
+    if (!apiKey) {
+      res.json({
+        configured: false,
+        items: [],
+        message: 'YOUTUBE_API_KEY is not configured in Settings > Secrets yet.',
+      });
+      return;
+    }
+
+    const ip = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    const bucket = ytRateLimits.get(ip);
+    const state = bucket && bucket.resetAt > now ? bucket : { count: 0, resetAt: now + 60_000 };
+    if (state.count >= 30) {
+      res.status(429).json({ configured: true, items: [], error: 'Rate limit reached. Try again in a minute.' });
+      return;
+    }
+    state.count += 1;
+    ytRateLimits.set(ip, state);
+    if (ytRateLimits.size > 500) {
+      for (const [k, v] of ytRateLimits.entries()) {
+        if (v.resetAt <= now) ytRateLimits.delete(k);
+      }
+    }
+
+    const rawQ = typeof req.query.q === 'string' ? req.query.q : '';
+    const q = rawQ.trim().slice(0, 120) || 'Bollywood Hindi songs';
+    const rawLimit = Number.parseInt(String(req.query.limit || '14'), 10);
+    const maxResults = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 20) : 14;
+
+    try {
+      const searchUrl = new URL('https://www.googleapis.com/youtube/v3/search');
+      searchUrl.searchParams.set('part', 'snippet');
+      searchUrl.searchParams.set('type', 'video');
+      searchUrl.searchParams.set('videoEmbeddable', 'true');
+      searchUrl.searchParams.set('videoCategoryId', '10');
+      searchUrl.searchParams.set('safeSearch', 'moderate');
+      searchUrl.searchParams.set('maxResults', String(maxResults));
+      searchUrl.searchParams.set('q', q);
+      searchUrl.searchParams.set('key', apiKey);
+
+      const searchRes = await fetch(searchUrl.toString(), {
+        signal: AbortSignal.timeout(9000),
+        headers: { Accept: 'application/json' },
+      });
+
+      if (!searchRes.ok) {
+        const status = searchRes.status === 403 || searchRes.status === 429 ? 429 : 502;
+        res.status(status).json({
+          configured: true,
+          items: [],
+          error:
+            searchRes.status === 403
+              ? 'YouTube API quota exceeded or key restricted. Check Settings > Secrets.'
+              : `YouTube search failed (HTTP ${searchRes.status}).`,
+        });
+        return;
+      }
+
+      const searchJson = (await searchRes.json()) as {
+        items?: Array<{
+          id?: { videoId?: string };
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            publishedAt?: string;
+            thumbnails?: {
+              high?: { url?: string };
+              medium?: { url?: string };
+              default?: { url?: string };
+            };
+          };
+        }>;
+      };
+
+      const validIdRe = /^[a-zA-Z0-9_-]{11}$/;
+      const baseItems = (Array.isArray(searchJson.items) ? searchJson.items : [])
+        .map((entry) => {
+          const videoId = String(entry?.id?.videoId || '').trim();
+          if (!validIdRe.test(videoId)) return null;
+          const sn = entry?.snippet || {};
+          const thumb =
+            sn.thumbnails?.medium?.url ||
+            sn.thumbnails?.high?.url ||
+            sn.thumbnails?.default?.url ||
+            '';
+          const safeThumb = thumb.startsWith('https://') ? thumb : '';
+          return {
+            videoId,
+            title: decodeBasicEntities(String(sn.title || '').trim()),
+            channelTitle: decodeBasicEntities(String(sn.channelTitle || 'YouTube Music').trim()),
+            thumbnailUrl: safeThumb,
+            publishedAt: String(sn.publishedAt || ''),
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null && x.title.length > 0);
+
+      // Enrich durations & view counts via single batched videos.list request
+      const metaMap = new Map<string, { durationSeconds: number; viewCount: number }>();
+      if (baseItems.length > 0) {
+        try {
+          const detailsUrl = new URL('https://www.googleapis.com/youtube/v3/videos');
+          detailsUrl.searchParams.set('part', 'contentDetails,statistics');
+          detailsUrl.searchParams.set('id', baseItems.map((i) => i.videoId).join(','));
+          detailsUrl.searchParams.set('key', apiKey);
+          const detailsRes = await fetch(detailsUrl.toString(), {
+            signal: AbortSignal.timeout(7000),
+            headers: { Accept: 'application/json' },
+          });
+          if (detailsRes.ok) {
+            const detailsJson = (await detailsRes.json()) as {
+              items?: Array<{
+                id?: string;
+                contentDetails?: { duration?: string };
+                statistics?: { viewCount?: string };
+              }>;
+            };
+            for (const d of Array.isArray(detailsJson.items) ? detailsJson.items : []) {
+              const id = String(d?.id || '');
+              if (!validIdRe.test(id)) continue;
+              metaMap.set(id, {
+                durationSeconds: parseIsoDurationSeconds(String(d?.contentDetails?.duration || '')),
+                viewCount: Number.parseInt(String(d?.statistics?.viewCount || '0'), 10) || 0,
+              });
+            }
+          }
+        } catch {
+          // Return base search items gracefully even if details enrichment times out.
+        }
+      }
+
+      const items = baseItems.map((item) => {
+        const extra = metaMap.get(item.videoId);
+        return {
+          ...item,
+          durationSeconds: extra?.durationSeconds || 0,
+          viewCount: extra?.viewCount || 0,
+        };
+      });
+
+      res.json({ configured: true, items });
+    } catch {
+      res.status(502).json({
+        configured: true,
+        items: [],
+        error: 'Could not reach YouTube Data API right now.',
+      });
+    }
+  });
+
   const isProd = process.env.NODE_ENV === 'production';
   if (isProd) {
     const distDir = path.join(ROOT_DIR, 'dist');

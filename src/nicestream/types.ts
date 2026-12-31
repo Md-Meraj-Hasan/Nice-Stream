@@ -35,15 +35,16 @@ export interface Playlist {
 
 export const DISCOVERY_TAGS = [
   'All',
-  '320k',
+  'Pakistani Ghazal',
   'Ghazal',
-  'Sufi',
   'Qawwali',
+  'Sufi',
+  'Bollywood',
   'Hindi',
   'Urdu',
   'Punjabi',
-  'Coke Studio',
   'Classical',
+  '320k',
   'Indie',
   'Archive',
   'Instrumental',
@@ -88,29 +89,62 @@ export function sourceLabel(source: TrackSource): string {
   }
 }
 
-const SPELLING_MAP: Record<string, string[]> = {
-  gazal: ['ghazal'],
-  gazals: ['ghazal'],
-  gajal: ['ghazal'],
-  ghazals: ['ghazal'],
-  qawali: ['qawwali'],
-  qawalli: ['qawwali'],
-  kawali: ['qawwali'],
-  qawwalis: ['qawwali'],
-  sufiyana: ['sufi'],
-  sufiana: ['sufi'],
-  kalam: ['sufi', 'qawwali'],
-  naat: ['urdu', 'naat'],
-  hamd: ['urdu', 'hamd'],
-  punjbi: ['punjabi'],
-  hindustani: ['classical', 'hindustani'],
-  raga: ['classical', 'raag'],
-  raag: ['classical', 'raga'],
-  ghazl: ['ghazal'],
-  nusrat: ['qawwali', 'nusrat'],
-  jagjit: ['ghazal', 'jagjit'],
-  mehdi: ['ghazal', 'mehdi'],
+// Strictly spelling/typo fixes only — NEVER replace artist names or genre words.
+const TYPO_MAP: Record<string, string> = {
+  gazal: 'ghazal',
+  gazals: 'ghazal',
+  gajal: 'ghazal',
+  ghazals: 'ghazal',
+  ghazl: 'ghazal',
+  qawali: 'qawwali',
+  qawalli: 'qawwali',
+  kawali: 'qawwali',
+  qawwalis: 'qawwali',
+  sufiyana: 'sufi',
+  sufiana: 'sufi',
+  punjbi: 'punjabi',
+  bolywood: 'bollywood',
+  bollywod: 'bollywood',
+  pakisani: 'pakistani',
+  pakstani: 'pakistani',
 };
+
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'song',
+  'songs',
+  'music',
+  'mp3',
+  'audio',
+  'full',
+  'new',
+  'all',
+  'best',
+  'movie',
+  'movies',
+  'download',
+]);
+
+export function cleanTrackTitle(raw: string): string {
+  let text = raw;
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(text)) text = decodeURIComponent(text);
+  } catch {
+    // Keep original if malformed URI sequence.
+  }
+  return text
+    .replace(/\(?\s*MP3[_\s-]*\d+\s*K(?:bps)?\s*\)?/gi, '')
+    .replace(/\(\s*\d{2,3}\s*k\s*\)/gi, '')
+    .replace(/\(\s*\d{3,4}p\s*\)/gi, '')
+    .replace(/_{2,}/g, ' ')
+    .replace(/_/g, ' ')
+    .replace(/\s*\|\s*/g, ' · ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
 
 export function normalizeSearchQuery(raw: string): string {
   const tokens = raw
@@ -120,29 +154,83 @@ export function normalizeSearchQuery(raw: string): string {
     .split(/\s+/)
     .filter(Boolean);
 
-  const normalized = tokens.map((tok) => {
-    const mapped = SPELLING_MAP[tok];
-    return mapped ? mapped[0] : tok;
-  });
-  return normalized.join(' ');
+  return tokens.map((tok) => TYPO_MAP[tok] ?? tok).join(' ');
 }
 
 export function expandSearchTerms(raw: string): string[] {
-  const tokens = raw
-    .toLowerCase()
-    .trim()
-    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+  const normalized = normalizeSearchQuery(raw);
+  const tokens = normalized
     .split(/\s+/)
-    .filter((t) => t.length >= 2);
-  const out = new Set<string>();
-  for (const tok of tokens) {
-    out.add(tok);
-    const mapped = SPELLING_MAP[tok];
-    if (mapped) {
-      for (const m of mapped) out.add(m);
-    }
+    .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+  if (tokens.length > 0) return [...new Set(tokens)];
+  return normalized.split(/\s+/).filter((t) => t.length >= 2);
+}
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholeWord(haystack: string, word: string): boolean {
+  if (!word) return false;
+  if (/[^\x00-\x7F]/.test(word)) {
+    return haystack.includes(word);
   }
-  return [...out];
+  const re = new RegExp(`(^|[^a-z0-9])${escapeRegex(word)}($|[^a-z0-9])`, 'i');
+  return re.test(haystack);
+}
+
+const NOISE_PATTERN =
+  /\b(quran|surah|reciter|hadith|tafseer|bayans?|sermon|interview|podcast|uscourts|peace plan|flotzilla|trump|bensound)\b/i;
+
+export function isRelevantMusicTrack(track: Track, rawQuery: string): boolean {
+  const cleanQ = normalizeSearchQuery(rawQuery);
+  const title = cleanTrackTitle(track.title).toLowerCase();
+  const artist = track.artist.toLowerCase();
+  const tags = track.tags.join(' ').toLowerCase();
+  const haystack = `${title} ${artist} ${tags}`;
+
+  // Reject non-music noise unless the user explicitly searched for it.
+  if (NOISE_PATTERN.test(haystack) && !NOISE_PATTERN.test(cleanQ)) {
+    return false;
+  }
+
+  // Reject obvious non-music short clips.
+  if (track.durationSeconds > 0 && track.durationSeconds < 25) return false;
+
+  if (!cleanQ) return true;
+
+  // Special handling for Pakistani Ghazal queries so real Pakistani masters match even if "pakistani" isn't in the title.
+  if (cleanQ === 'pakistani ghazal' || cleanQ === 'urdu ghazal') {
+    const hasGhazalOrMaster =
+      containsWholeWord(haystack, 'ghazal') ||
+      containsWholeWord(haystack, 'ghazals') ||
+      /(mehdi hassan|ghulam ali|farida khanum|iqbal bano|abida parveen|ahmed rushdi|noor jehan|ataullah|munni begum|habib wali|pakistan)/i.test(
+        haystack
+      );
+    return hasGhazalOrMaster;
+  }
+
+  const terms = expandSearchTerms(cleanQ);
+  if (terms.length === 0) return true;
+
+  // Single-word query MUST match whole word (prevents "ghazal" -> "gaza" and "hindi" -> "hindia").
+  if (terms.length === 1) {
+    const term = terms[0];
+    return (
+      containsWholeWord(title, term) ||
+      containsWholeWord(artist, term) ||
+      containsWholeWord(tags, term)
+    );
+  }
+
+  // Multi-word query: require exact phrase OR at least half (min 2) of the meaningful words to match as whole words.
+  if (haystack.includes(cleanQ)) return true;
+  let hits = 0;
+  for (const term of terms) {
+    if (containsWholeWord(haystack, term)) hits += 1;
+  }
+  const required = Math.min(terms.length, Math.max(2, Math.ceil(terms.length * 0.6)));
+  return hits >= required;
 }
 
 export function sortTracksByQuality(tracks: Track[]): Track[] {
@@ -161,7 +249,7 @@ export function sortTracksByQuality(tracks: Track[]): Track[] {
 }
 
 function trackRelevanceScore(track: Track, query: string): number {
-  const title = track.title.toLowerCase();
+  const title = cleanTrackTitle(track.title).toLowerCase();
   const artist = track.artist.toLowerCase();
   const tags = track.tags.join(' ').toLowerCase();
   const haystack = `${title} ${artist} ${tags}`;
@@ -169,51 +257,51 @@ function trackRelevanceScore(track: Track, query: string): number {
   let score = 0;
 
   // MP3 smoothness & bitrate bonus (prefer smooth MP3 up to 320kbps)
-  if (track.isMp3 !== false && track.quality !== 'flac') score += 45;
-  if (track.bitrateKbps >= 300) score += 26;
-  else if (track.bitrateKbps >= 256) score += 21;
-  else if (track.bitrateKbps >= 192) score += 16;
-  else if (track.bitrateKbps >= 128) score += 10;
+  if (track.isMp3 !== false && track.quality !== 'flac') score += 35;
+  if (track.bitrateKbps >= 300) score += 22;
+  else if (track.bitrateKbps >= 256) score += 18;
+  else if (track.bitrateKbps >= 192) score += 14;
+  else if (track.bitrateKbps >= 128) score += 9;
 
-  // Popularity signal (log-scaled so viral tracks rank above low-quality uploads)
+  // Popularity signal (log-scaled)
   const pop = (track.playCount || 0) + (track.downloads || 0) + (track.favoriteCount || 0) * 6;
-  if (pop > 0) score += Math.min(32, Math.log10(pop + 1) * 7.5);
+  if (pop > 0) score += Math.min(28, Math.log10(pop + 1) * 6.5);
 
-  // Duration sanity (avoid tiny clips / broken 5-second entries)
-  if (track.durationSeconds >= 90 && track.durationSeconds <= 900) score += 8;
-  else if (track.durationSeconds > 0 && track.durationSeconds < 30) score -= 25;
+  if (track.durationSeconds >= 90 && track.durationSeconds <= 1200) score += 8;
 
   const cleanQ = normalizeSearchQuery(query);
   if (!cleanQ) {
-    // Boost core India/Pakistan genres when browsing Home
-    if (/(ghazal|sufi|qawwali|hindi|urdu|punjabi|classical|hindustani|bollywood|coke studio)/i.test(haystack)) {
-      score += 18;
+    if (
+      /(ghazal|sufi|qawwali|hindi|urdu|punjabi|classical|hindustani|bollywood|mehdi hassan|ghulam ali|farida khanum|nusrat|jagjit)/i.test(
+        haystack
+      )
+    ) {
+      score += 20;
     }
     return score;
   }
 
-  const terms = expandSearchTerms(query);
-  if (title === cleanQ) score += 120;
-  else if (title.startsWith(cleanQ)) score += 75;
-  else if (title.includes(cleanQ)) score += 55;
-  else if (artist.includes(cleanQ)) score += 45;
-  else if (haystack.includes(cleanQ)) score += 25;
+  const terms = expandSearchTerms(cleanQ);
+  if (title === cleanQ) score += 160;
+  else if (title.startsWith(cleanQ)) score += 100;
+  else if (title.includes(cleanQ)) score += 75;
+  else if (artist.includes(cleanQ)) score += 65;
 
   let matchedCount = 0;
   for (const term of terms) {
-    if (title.includes(term)) {
-      score += 24;
+    if (containsWholeWord(title, term)) {
+      score += 36;
       matchedCount += 1;
-    } else if (artist.includes(term)) {
-      score += 16;
+    } else if (containsWholeWord(artist, term)) {
+      score += 28;
       matchedCount += 1;
-    } else if (tags.includes(term)) {
-      score += 10;
+    } else if (containsWholeWord(tags, term)) {
+      score += 12;
       matchedCount += 1;
     }
   }
 
-  if (terms.length > 1 && matchedCount >= terms.length) score += 22;
+  if (terms.length > 1 && matchedCount >= terms.length) score += 40;
   return score;
 }
 
